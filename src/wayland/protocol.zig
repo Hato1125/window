@@ -161,6 +161,39 @@ pub const cursor_shape_device_destroy: u32 = 0;
 pub const cursor_shape_device_set_shape: u32 = 1;
 pub const cursor_shape_default: u32 = 1;
 
+pub const text_input_mgr_destroy: u32 = 0;
+pub const text_input_mgr_get: u32 = 1;
+pub const text_input_destroy: u32 = 0;
+pub const text_input_enable: u32 = 1;
+pub const text_input_disable: u32 = 2;
+pub const text_input_set_content_type: u32 = 5;
+pub const text_input_set_cursor_rect: u32 = 6;
+pub const text_input_commit: u32 = 7;
+
+pub const text_input_event_enter: u32 = 0;
+pub const text_input_event_leave: u32 = 1;
+pub const text_input_event_preedit: u32 = 2;
+pub const text_input_event_commit: u32 = 3;
+pub const text_input_event_delete: u32 = 4;
+pub const text_input_event_done: u32 = 5;
+
+pub const content_hint_completion: u32 = 0x1;
+pub const content_hint_spellcheck: u32 = 0x2;
+pub const content_hint_auto_cap: u32 = 0x4;
+pub const content_hint_uppercase: u32 = 0x10;
+pub const content_hint_titlecase: u32 = 0x20;
+pub const content_hint_hidden_text: u32 = 0x40;
+pub const content_hint_sensitive_data: u32 = 0x80;
+pub const content_hint_multiline: u32 = 0x200;
+
+pub const content_purpose_normal: u32 = 0;
+pub const content_purpose_number: u32 = 3;
+pub const content_purpose_phone: u32 = 4;
+pub const content_purpose_url: u32 = 5;
+pub const content_purpose_email: u32 = 6;
+pub const content_purpose_password: u32 = 8;
+pub const content_purpose_pin: u32 = 9;
+
 const null_types: [4]?*const WlInterface = .{
     null,
     null,
@@ -198,6 +231,8 @@ pub const ProtocolTables = struct {
     types_get_decoration: [2]?*const WlInterface,
     types_get_cursor_pointer: [2]?*const WlInterface,
     types_get_cursor_tablet: [2]?*const WlInterface,
+    types_get_text_input: [2]?*const WlInterface,
+    types_text_input_surface: [1]?*const WlInterface,
 
     wm_base_requests: [4]WlMessage,
     wm_base_events: [1]WlMessage,
@@ -218,6 +253,9 @@ pub const ProtocolTables = struct {
     decoration_events: [1]WlMessage,
     cursor_shape_mgr_requests: [3]WlMessage,
     cursor_shape_device_requests: [2]WlMessage,
+    text_input_mgr_requests: [2]WlMessage,
+    text_input_requests: [8]WlMessage,
+    text_input_events: [6]WlMessage,
 
     xdg_wm_base: WlInterface,
     xdg_positioner: WlInterface,
@@ -232,6 +270,8 @@ pub const ProtocolTables = struct {
     toplevel_decoration: WlInterface,
     cursor_shape_manager: WlInterface,
     cursor_shape_device: WlInterface,
+    text_input_manager: WlInterface,
+    text_input: WlInterface,
 
     pub fn initInPlace(self: *ProtocolTables, core: CoreInterfaces) void {
         self.core = core;
@@ -288,6 +328,11 @@ pub const ProtocolTables = struct {
             &self.cursor_shape_device,
             null,
         };
+        self.types_get_text_input = .{
+            &self.text_input,
+            core.wl_seat,
+        };
+        self.types_text_input_surface = .{core.wl_surface};
 
         self.wm_base_requests = .{
             msg("destroy", "", &null_types),
@@ -401,6 +446,29 @@ pub const ProtocolTables = struct {
             msg("set_shape", "uu", &null_types),
         };
 
+        self.text_input_mgr_requests = .{
+            msg("destroy", "", &null_types),
+            msg("get_text_input", "no", &self.types_get_text_input),
+        };
+        self.text_input_requests = .{
+            msg("destroy", "", &null_types),
+            msg("enable", "", &null_types),
+            msg("disable", "", &null_types),
+            msg("set_surrounding_text", "sii", &null_types),
+            msg("set_text_change_cause", "u", &null_types),
+            msg("set_content_type", "uu", &null_types),
+            msg("set_cursor_rectangle", "iiii", &null_types),
+            msg("commit", "", &null_types),
+        };
+        self.text_input_events = .{
+            msg("enter", "o", &self.types_text_input_surface),
+            msg("leave", "o", &self.types_text_input_surface),
+            msg("preedit_string", "?sii", &null_types),
+            msg("commit_string", "?s", &null_types),
+            msg("delete_surrounding_text", "uu", &null_types),
+            msg("done", "u", &null_types),
+        };
+
         self.xdg_wm_base = iface(
             "xdg_wm_base",
             7,
@@ -478,6 +546,18 @@ pub const ProtocolTables = struct {
             1,
             &self.cursor_shape_device_requests,
             &.{},
+        );
+        self.text_input_manager = iface(
+            "zwp_text_input_manager_v3",
+            1,
+            &self.text_input_mgr_requests,
+            &.{},
+        );
+        self.text_input = iface(
+            "zwp_text_input_v3",
+            1,
+            &self.text_input_requests,
+            &self.text_input_events,
         );
     }
 };

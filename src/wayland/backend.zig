@@ -23,6 +23,9 @@ const NativeHandle = types.NativeHandle;
 const PhysicalKey = types.PhysicalKey;
 const Point = types.Point;
 const PointerButton = types.PointerButton;
+const PreeditCursor = types.PreeditCursor;
+const Rect = types.Rect;
+const TextInputConfig = types.TextInputConfig;
 const WheelUnit = types.WheelUnit;
 const WindowConfig = types.WindowConfig;
 const WindowId = types.WindowId;
@@ -60,6 +63,9 @@ const WindowEntry = struct {
     configured: bool = false,
     emitted_initial_metrics: bool = false,
     frame_requested: bool = false,
+    text_input_enabled: bool = false,
+    text_input_config: TextInputConfig = .{},
+    cursor_rect: ?Rect = null,
 
     fn maxOutputScale(self: *const WindowEntry) u32 {
         var max_scale: u32 = 1;
@@ -209,6 +215,53 @@ const PendingWheel = struct {
     }
 };
 
+const PendingTextInput = struct {
+    has_preedit: bool = false,
+    preedit_text: []u8 = &.{},
+    preedit_cursor_begin: i32 = 0,
+    preedit_cursor_end: i32 = 0,
+    has_commit: bool = false,
+    commit_text: []u8 = &.{},
+
+    fn reset(self: *PendingTextInput, allocator: std.mem.Allocator) void {
+        if (self.preedit_text.len > 0) allocator.free(self.preedit_text);
+        if (self.commit_text.len > 0) allocator.free(self.commit_text);
+        self.* = .{};
+    }
+
+    fn setPreedit(
+        self: *PendingTextInput,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        cursor_begin: i32,
+        cursor_end: i32,
+    ) Error!void {
+        const copy: []u8 = if (text.len > 0)
+            try allocator.dupe(u8, text)
+        else
+            &.{};
+        if (self.preedit_text.len > 0) allocator.free(self.preedit_text);
+        self.preedit_text = copy;
+        self.preedit_cursor_begin = cursor_begin;
+        self.preedit_cursor_end = cursor_end;
+        self.has_preedit = true;
+    }
+
+    fn setCommit(
+        self: *PendingTextInput,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+    ) Error!void {
+        const copy: []u8 = if (text.len > 0)
+            try allocator.dupe(u8, text)
+        else
+            &.{};
+        if (self.commit_text.len > 0) allocator.free(self.commit_text);
+        self.commit_text = copy;
+        self.has_commit = true;
+    }
+};
+
 const RepeatState = struct {
     window: WindowId,
     evdev_code: u32,
@@ -242,6 +295,9 @@ const State = struct {
     decoration_manager: ?*WlProxy = null,
     cursor_shape_manager: ?*WlProxy = null,
     cursor_shape_device: ?*WlProxy = null,
+    text_input_manager: ?*WlProxy = null,
+    text_input_mgr_name: u32 = 0,
+    text_input: ?*WlProxy = null,
     fallback_cursor: ?FallbackCursor = null,
     fallback_cursor_tried: bool = false,
     seat: ?*WlProxy = null,
@@ -266,16 +322,74 @@ const State = struct {
     repeat_delay_ms: i32 = 600,
     active_repeat: ?RepeatState = null,
 
+    text_input_window: ?WindowId = null,
+    text_input_has_preedit: bool = false,
+    pending_text_input: PendingTextInput = .{},
+
     outputs: std.ArrayList(*OutputEntry) = .empty,
     windows: SlotMap(*WindowEntry) = .{},
     pending_events: std.ArrayList(Event) = .empty,
     allocation_failed: bool = false,
     should_quit: bool = false,
 
+    fn freeEventMemory(self: *State, event: Event) void {
+        switch (event) {
+            .text_committed => |ev| {
+                if (ev.text.len > 0) self.allocator.free(ev.text);
+            },
+            .text_preedit => |ev| {
+                if (ev.text.len > 0) self.allocator.free(ev.text);
+            },
+            else => {},
+        }
+    }
+
+    fn clearPendingEvents(self: *State) void {
+        for (self.pending_events.items) |event| self.freeEventMemory(event);
+        self.pending_events.clearRetainingCapacity();
+    }
+
     fn enqueueEvent(self: *State, event: Event) void {
         self.pending_events.append(self.allocator, event) catch {
+            self.freeEventMemory(event);
             self.allocation_failed = true;
         };
+    }
+
+    fn clearActivePreedit(self: *State, win_id: WindowId) void {
+        if (!self.text_input_has_preedit) return;
+        self.text_input_has_preedit = false;
+        self.enqueueEvent(.{
+            .text_preedit = .{
+                .window = win_id,
+                .text = "",
+                .cursor = null,
+            },
+        });
+    }
+
+    fn enqueueDirectText(self: *State, win_id: WindowId, evdev_code: u32) void {
+        const entry_ptr = self.windows.get(win_id) orelse return;
+        if (!entry_ptr.*.text_input_enabled) return;
+        if (self.text_input_has_preedit) return;
+        if (self.modifiers.ctrl or self.modifiers.alt or self.modifiers.super)
+            return;
+
+        const xkb = &(self.xkb orelse return);
+        var utf8_buf: [64]u8 = @splat(0);
+        const text = xkb.translateText(evdev_code, &utf8_buf);
+        if (text.len == 0) return;
+
+        const owned = self.allocator.dupe(u8, text) catch {
+            self.allocation_failed = true;
+            return;
+        };
+        self.enqueueEvent(.{
+            .text_committed = .{
+                .window = win_id,
+                .text = owned,
+            },
+        });
     }
 
     fn nextRepeatTimeoutMs(self: *const State) i32 {
@@ -312,6 +426,7 @@ const State = struct {
                 .raw_scancode = repeat.evdev_code,
             },
         });
+        self.enqueueDirectText(repeat.window, repeat.evdev_code);
 
         repeat.next_fire_ns += repeat.interval_ns;
         if (repeat.next_fire_ns < now)
@@ -450,8 +565,9 @@ pub const Backend = struct {
         }
         state.windows.deinit(allocator);
 
-        // Releasing the pointer can still enqueue pointer_left.
+        // Releasing the pointer or text input can still enqueue leave/clear events.
         cleanupGlobals(state);
+        state.clearPendingEvents();
         state.pending_events.deinit(allocator);
         _ = state.client.displayFlush(state.display);
         state.client.displayDisconnect(state.display);
@@ -644,6 +760,14 @@ pub const Backend = struct {
                 state.active_repeat = null;
             }
         }
+        if (state.text_input_window) |focused| {
+            if (focused.eql(id)) {
+                if (entry.text_input_enabled) sendTextInputDisable(state);
+                state.text_input_window = null;
+                state.text_input_has_preedit = false;
+                state.pending_text_input.reset(state.allocator);
+            }
+        }
 
         entry.destroyResources(state.allocator);
         state.allocator.destroy(entry);
@@ -676,6 +800,74 @@ pub const Backend = struct {
                 .surface = @ptrCast(entry_ptr.*.surface),
             },
         };
+    }
+
+    pub fn beginTextInput(
+        self: *Backend,
+        id: WindowId,
+        config: TextInputConfig,
+    ) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+        const entry = entry_ptr.*;
+
+        entry.text_input_enabled = true;
+        entry.text_input_config = config;
+
+        if (state.text_input_window) |focused| {
+            if (focused.eql(id)) {
+                // Enabling resets any previous IME composition state on the compositor.
+                state.clearActivePreedit(id);
+                state.pending_text_input.reset(state.allocator);
+                sendTextInputEnable(state, entry);
+                _ = state.client.displayFlush(state.display);
+            }
+        }
+    }
+
+    pub fn endTextInput(self: *Backend, id: WindowId) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+        const entry = entry_ptr.*;
+
+        const was_enabled = entry.text_input_enabled;
+        entry.text_input_enabled = false;
+        entry.cursor_rect = null;
+
+        if (state.text_input_window) |focused| {
+            if (focused.eql(id)) {
+                state.clearActivePreedit(id);
+                state.pending_text_input.reset(state.allocator);
+                if (was_enabled) {
+                    sendTextInputDisable(state);
+                    _ = state.client.displayFlush(state.display);
+                }
+            }
+        }
+    }
+
+    pub fn setCursorRect(
+        self: *Backend,
+        id: WindowId,
+        rect: Rect,
+    ) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+        const entry = entry_ptr.*;
+
+        entry.cursor_rect = rect;
+
+        if (!entry.text_input_enabled) return;
+        if (state.text_input_window) |focused| {
+            if (focused.eql(id)) {
+                sendTextInputCursorRect(state, rect);
+                sendTextInputCommit(state);
+                _ = state.client.displayFlush(state.display);
+            }
+        }
     }
 
     pub fn run(self: *Backend, app_ptr: anytype, handler: anytype) Error!void {
@@ -770,7 +962,7 @@ pub const Backend = struct {
                 if (!state.windows.contains(win_id)) continue;
             handler.onEvent(app_ptr, event);
         }
-        state.pending_events.clearRetainingCapacity();
+        state.clearPendingEvents();
 
         if (state.allocation_failed) return error.OutOfMemory;
     }
@@ -870,9 +1062,50 @@ fn releaseKeyboard(state: *State) void {
     }
 }
 
+fn releaseTextInput(state: *State) void {
+    state.pending_text_input.reset(state.allocator);
+
+    if (state.text_input) |text_input| {
+        state.text_input = null;
+        state.client.marshalDestroy(text_input, protocol.text_input_destroy);
+    }
+
+    if (state.text_input_window) |win_id| {
+        state.text_input_window = null;
+        state.clearActivePreedit(win_id);
+    }
+
+    state.text_input_has_preedit = false;
+}
+
+fn ensureTextInput(state: *State) Error!void {
+    if (state.text_input != null) return;
+    const mgr = state.text_input_manager orelse return;
+    const seat = state.seat orelse return;
+
+    var args: [2]WlArgument = .{
+        .{ .new_id = 0 },
+        .{ .object = @ptrCast(seat) },
+    };
+    const text_input = try state.client.marshalConstructor(
+        mgr,
+        protocol.text_input_mgr_get,
+        &state.client.tables.text_input,
+        &args,
+    );
+    errdefer state.client.marshalDestroy(
+        text_input,
+        protocol.text_input_destroy,
+    );
+
+    try state.client.addDispatcher(text_input, onTextInputEvent, state);
+    state.text_input = text_input;
+}
+
 fn releaseSeat(state: *State) void {
     releasePointer(state);
     releaseKeyboard(state);
+    releaseTextInput(state);
     const seat = state.seat orelse return;
     state.seat = null;
     state.seat_global_name = 0;
@@ -907,6 +1140,8 @@ fn cleanupGlobals(state: *State) void {
     }
     state.outputs.deinit(state.allocator);
 
+    if (state.text_input_manager) |mgr|
+        client.marshalDestroy(mgr, protocol.text_input_mgr_destroy);
     if (state.cursor_shape_manager) |mgr|
         client.marshalDestroy(mgr, protocol.cursor_shape_mgr_destroy);
     if (state.decoration_manager) |mgr|
@@ -1024,6 +1259,12 @@ fn bindGlobal(
         try client.addDispatcher(seat, onSeatEvent, state);
         state.seat = seat;
         state.seat_global_name = name;
+
+        ensureTextInput(state) catch |err| {
+            state.seat = null;
+            state.seat_global_name = 0;
+            return err;
+        };
     } else if (std.mem.eql(u8, iface_name, "wp_cursor_shape_manager_v1")) {
         state.cursor_shape_manager = try client.bindRegistry(
             state.registry,
@@ -1031,6 +1272,17 @@ fn bindGlobal(
             &tables.cursor_shape_manager,
             1,
         );
+    } else if (std.mem.eql(u8, iface_name, "zwp_text_input_manager_v3") and
+        state.text_input_manager == null)
+    {
+        state.text_input_manager = try client.bindRegistry(
+            state.registry,
+            name,
+            &tables.text_input_manager,
+            1,
+        );
+        state.text_input_mgr_name = name;
+        try ensureTextInput(state);
     } else if (std.mem.eql(u8, iface_name, "wl_shm") and state.shm == null) {
         state.shm = try client.bindRegistry(
             state.registry,
@@ -1044,6 +1296,17 @@ fn bindGlobal(
 fn removeGlobal(state: *State, name: u32) void {
     if (state.seat != null and state.seat_global_name == name) {
         releaseSeat(state);
+        return;
+    }
+
+    if (state.text_input_manager != null and state.text_input_mgr_name == name) {
+        releaseTextInput(state);
+        state.client.marshalDestroy(
+            state.text_input_manager.?,
+            protocol.text_input_mgr_destroy,
+        );
+        state.text_input_manager = null;
+        state.text_input_mgr_name = 0;
         return;
     }
 
@@ -1407,6 +1670,7 @@ fn onKeyboardEvent(
         });
 
         if (key_state == .pressed) {
+            state.enqueueDirectText(win_id, evdev_code);
             const repeats = if (state.xkb) |*xkb|
                 xkb.keyRepeats(evdev_code)
             else
@@ -1447,6 +1711,327 @@ fn onKeyboardEvent(
     }
 
     return 0;
+}
+
+fn encodeContentHint(config: TextInputConfig) u32 {
+    var hint: u32 = 0;
+    if (config.completion) hint |= protocol.content_hint_completion;
+    if (config.spellcheck) hint |= protocol.content_hint_spellcheck;
+    if (config.multiline) hint |= protocol.content_hint_multiline;
+
+    switch (config.auto_capitalization) {
+        .none => {},
+        .sentences => hint |= protocol.content_hint_auto_cap,
+        .words => hint |= protocol.content_hint_titlecase,
+        .all => hint |= protocol.content_hint_uppercase,
+    }
+
+    if (config.purpose == .password or config.purpose == .pin) {
+        hint |= protocol.content_hint_hidden_text;
+        hint |= protocol.content_hint_sensitive_data;
+    }
+
+    return hint;
+}
+
+fn encodeContentPurpose(config: TextInputConfig) u32 {
+    return switch (config.purpose) {
+        .normal => protocol.content_purpose_normal,
+        .number => protocol.content_purpose_number,
+        .phone => protocol.content_purpose_phone,
+        .url => protocol.content_purpose_url,
+        .email => protocol.content_purpose_email,
+        .password => protocol.content_purpose_password,
+        .pin => protocol.content_purpose_pin,
+    };
+}
+
+fn f64ToClampedI32(value: f64, min_val: i32, max_val: i32) i32 {
+    if (!std.math.isFinite(value)) return 0;
+
+    const min_f: f64 = @floatFromInt(min_val);
+    const max_f: f64 = @floatFromInt(max_val);
+    const clamped = std.math.clamp(@round(value), min_f, max_f);
+
+    return @intFromFloat(clamped);
+}
+
+fn sendTextInputCursorRect(state: *State, rect: Rect) void {
+    const text_input = state.text_input orelse return;
+    const max_i32 = std.math.maxInt(i32);
+    const min_i32 = std.math.minInt(i32);
+    var rect_args: [4]WlArgument = .{
+        .{ .int = f64ToClampedI32(rect.x, min_i32, max_i32) },
+        .{ .int = f64ToClampedI32(rect.y, min_i32, max_i32) },
+        .{ .int = f64ToClampedI32(rect.width, 0, max_i32) },
+        .{ .int = f64ToClampedI32(rect.height, 0, max_i32) },
+    };
+    state.client.marshal(
+        text_input,
+        protocol.text_input_set_cursor_rect,
+        &rect_args,
+    );
+}
+
+fn sendTextInputCommit(state: *State) void {
+    const text_input = state.text_input orelse return;
+    state.client.marshal(text_input, protocol.text_input_commit, null);
+}
+
+fn sendTextInputEnable(state: *State, entry: *const WindowEntry) void {
+    const text_input = state.text_input orelse return;
+    state.client.marshal(text_input, protocol.text_input_enable, null);
+
+    var type_args: [2]WlArgument = .{
+        .{ .uint = encodeContentHint(entry.text_input_config) },
+        .{ .uint = encodeContentPurpose(entry.text_input_config) },
+    };
+    state.client.marshal(
+        text_input,
+        protocol.text_input_set_content_type,
+        &type_args,
+    );
+
+    if (entry.cursor_rect) |rect| sendTextInputCursorRect(state, rect);
+    sendTextInputCommit(state);
+}
+
+fn sendTextInputDisable(state: *State) void {
+    const text_input = state.text_input orelse return;
+    state.client.marshal(text_input, protocol.text_input_disable, null);
+    sendTextInputCommit(state);
+}
+
+fn snapToUtf8Boundary(text: []const u8, index: usize) usize {
+    var pos = @min(index, text.len);
+    while (pos > 0 and pos < text.len and (text[pos] & 0xC0) == 0x80)
+        pos -= 1;
+
+    return pos;
+}
+
+fn parsePreeditCursor(
+    text: []const u8,
+    raw_begin: i32,
+    raw_end: i32,
+) ?PreeditCursor {
+    if (text.len == 0) return null;
+    if (raw_begin == -1 and raw_end == -1) return null;
+
+    const raw_b: usize = if (raw_begin <= 0) 0 else @intCast(raw_begin);
+    const raw_e: usize = if (raw_end <= 0) 0 else @intCast(raw_end);
+
+    return .{
+        .begin = snapToUtf8Boundary(text, raw_b),
+        .end = snapToUtf8Boundary(text, raw_e),
+    };
+}
+
+fn onTextInputEvent(
+    impl: ?*const anyopaque,
+    _: ?*anyopaque,
+    opcode: u32,
+    _: *const WlMessage,
+    args: [*]const WlArgument,
+) callconv(.c) c_int {
+    const mutable_raw = @constCast(impl orelse return 0);
+    const state: *State = @ptrCast(@alignCast(mutable_raw));
+
+    if (opcode == protocol.text_input_event_enter) {
+        const surface_obj = args[0].object orelse return 0;
+        const win_id = state.findWindowBySurface(@ptrCast(surface_obj)) orelse
+            return 0;
+
+        if (state.text_input_window) |prev| state.clearActivePreedit(prev);
+        state.pending_text_input.reset(state.allocator);
+        state.text_input_has_preedit = false;
+        state.text_input_window = win_id;
+
+        if (state.windows.get(win_id)) |entry_ptr| {
+            if (entry_ptr.*.text_input_enabled)
+                sendTextInputEnable(state, entry_ptr.*);
+        }
+    } else if (opcode == protocol.text_input_event_leave) {
+        state.pending_text_input.reset(state.allocator);
+        const surface_obj = args[0].object;
+        const leaving_win = if (surface_obj) |obj|
+            state.findWindowBySurface(@ptrCast(obj))
+        else
+            state.text_input_window;
+
+        if (state.text_input_window) |current| {
+            if (leaving_win == null or current.eql(leaving_win.?)) {
+                state.text_input_window = null;
+                state.clearActivePreedit(current);
+            }
+        }
+    } else if (opcode == protocol.text_input_event_preedit) {
+        const raw = if (args[0].string) |ptr| std.mem.span(ptr) else "";
+        const text = if (std.unicode.utf8ValidateSlice(raw)) raw else "";
+        state.pending_text_input.setPreedit(
+            state.allocator,
+            text,
+            args[1].int,
+            args[2].int,
+        ) catch {
+            state.allocation_failed = true;
+            return 0;
+        };
+    } else if (opcode == protocol.text_input_event_commit) {
+        const raw = if (args[0].string) |ptr| std.mem.span(ptr) else "";
+        const text = if (std.unicode.utf8ValidateSlice(raw)) raw else "";
+        state.pending_text_input.setCommit(state.allocator, text) catch {
+            state.allocation_failed = true;
+            return 0;
+        };
+    } else if (opcode == protocol.text_input_event_done) {
+        const win_id = state.text_input_window orelse {
+            state.pending_text_input.reset(state.allocator);
+            return 0;
+        };
+        const entry_ptr = state.windows.get(win_id) orelse {
+            state.pending_text_input.reset(state.allocator);
+            return 0;
+        };
+        if (!entry_ptr.*.text_input_enabled) {
+            state.pending_text_input.reset(state.allocator);
+            return 0;
+        }
+
+        const commit_text = state.pending_text_input.commit_text;
+        const has_commit = state.pending_text_input.has_commit and
+            commit_text.len > 0;
+        state.pending_text_input.commit_text = &.{};
+        state.pending_text_input.has_commit = false;
+
+        const preedit_text = state.pending_text_input.preedit_text;
+        const preedit_begin = state.pending_text_input.preedit_cursor_begin;
+        const preedit_end = state.pending_text_input.preedit_cursor_end;
+        const has_new_preedit = state.pending_text_input.has_preedit and
+            preedit_text.len > 0;
+        state.pending_text_input.preedit_text = &.{};
+        state.pending_text_input.has_preedit = false;
+        state.pending_text_input.preedit_cursor_begin = 0;
+        state.pending_text_input.preedit_cursor_end = 0;
+
+        // Per zwp_text_input_v3.done, clear active preedit before inserting
+        // committed text; direct preedit updates without a commit replace in place.
+        if (state.text_input_has_preedit and (has_commit or !has_new_preedit))
+            state.clearActivePreedit(win_id);
+
+        if (has_commit) {
+            state.enqueueEvent(.{
+                .text_committed = .{
+                    .window = win_id,
+                    .text = commit_text,
+                },
+            });
+        } else if (commit_text.len > 0) {
+            state.allocator.free(commit_text);
+        }
+
+        if (has_new_preedit) {
+            state.text_input_has_preedit = true;
+            state.enqueueEvent(.{
+                .text_preedit = .{
+                    .window = win_id,
+                    .text = preedit_text,
+                    .cursor = parsePreeditCursor(
+                        preedit_text,
+                        preedit_begin,
+                        preedit_end,
+                    ),
+                },
+            });
+        } else if (preedit_text.len > 0) {
+            state.allocator.free(preedit_text);
+        }
+    }
+
+    return 0;
+}
+
+test "parsePreeditCursor and f64ToClampedI32 handle edge cases" {
+    try std.testing.expectEqual(
+        @as(?PreeditCursor, null),
+        parsePreeditCursor("abc", -1, -1),
+    );
+    try std.testing.expectEqual(
+        @as(?PreeditCursor, null),
+        parsePreeditCursor("", 0, 0),
+    );
+    try std.testing.expectEqual(
+        @as(?PreeditCursor, .{
+            .begin = 0,
+            .end = 3,
+        }),
+        parsePreeditCursor("あいう", 2, 5),
+    );
+    try std.testing.expectEqual(
+        @as(?PreeditCursor, .{
+            .begin = 9,
+            .end = 9,
+        }),
+        parsePreeditCursor("あいう", 99, 99),
+    );
+
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        f64ToClampedI32(std.math.nan(f64), -100, 100),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        f64ToClampedI32(std.math.inf(f64), -100, 100),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        f64ToClampedI32(-5.4, 0, 100),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 43),
+        f64ToClampedI32(42.6, -100, 100),
+    );
+}
+
+test "encodeContentHint adds hidden_text and sensitive_data for password and pin" {
+    const pw_hint = encodeContentHint(.{
+        .purpose = .password,
+        .multiline = false,
+        .completion = false,
+        .spellcheck = false,
+        .auto_capitalization = .none,
+    });
+    const required_secret = protocol.content_hint_hidden_text |
+        protocol.content_hint_sensitive_data;
+    try std.testing.expectEqual(required_secret, pw_hint & required_secret);
+    try std.testing.expectEqual(
+        protocol.content_purpose_password,
+        encodeContentPurpose(.{ .purpose = .password }),
+    );
+
+    const pin_hint = encodeContentHint(.{ .purpose = .pin });
+    try std.testing.expectEqual(required_secret, pin_hint & required_secret);
+    try std.testing.expectEqual(
+        protocol.content_purpose_pin,
+        encodeContentPurpose(.{ .purpose = .pin }),
+    );
+
+    const rich_hint = encodeContentHint(.{
+        .purpose = .email,
+        .multiline = true,
+        .completion = true,
+        .spellcheck = true,
+        .auto_capitalization = .words,
+    });
+    const expected_rich = protocol.content_hint_multiline |
+        protocol.content_hint_completion |
+        protocol.content_hint_spellcheck |
+        protocol.content_hint_titlecase;
+    try std.testing.expectEqual(expected_rich, rich_hint);
+    try std.testing.expectEqual(
+        protocol.content_purpose_email,
+        encodeContentPurpose(.{ .purpose = .email }),
+    );
 }
 
 fn mapPointerButton(raw_button: u32) PointerButton {

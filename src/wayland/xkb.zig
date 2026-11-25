@@ -64,6 +64,12 @@ pub const Xkb = struct {
         [*:0]const u8,
         u32,
     ) callconv(.c) c_int,
+    stateKeyGetUtf8: *const fn (
+        *XkbState,
+        u32,
+        [*]u8,
+        usize,
+    ) callconv(.c) c_int,
     keysymToUtf32: *const fn (u32) callconv(.c) u32,
 
     pub fn init() InitError!Xkb {
@@ -135,6 +141,11 @@ pub const Xkb = struct {
             handle,
             "xkb_state_mod_name_is_active",
         );
+        const state_key_utf8 = try loadSymbol(
+            *const fn (*XkbState, u32, [*]u8, usize) callconv(.c) c_int,
+            handle,
+            "xkb_state_key_get_utf8",
+        );
         const keysym_utf32 = try loadSymbol(
             *const fn (u32) callconv(.c) u32,
             handle,
@@ -158,6 +169,7 @@ pub const Xkb = struct {
             .stateUpdateMask = state_update,
             .stateKeyGetLayout = state_layout,
             .stateModNameActive = state_mod_active,
+            .stateKeyGetUtf8 = state_key_utf8,
             .keysymToUtf32 = keysym_utf32,
         };
 
@@ -281,6 +293,32 @@ pub const Xkb = struct {
         const keymap = self.keymap orelse return true;
 
         return self.keymapKeyRepeats(keymap, evdev_code + 8) != 0;
+    }
+
+    pub fn translateText(
+        self: *const Xkb,
+        evdev_code: u32,
+        buffer: []u8,
+    ) []const u8 {
+        const state = self.state orelse return "";
+        if (buffer.len == 0) return "";
+
+        const written = self.stateKeyGetUtf8(
+            state,
+            evdev_code + 8,
+            buffer.ptr,
+            buffer.len,
+        );
+        if (written <= 0) return "";
+
+        const len: usize = @intCast(written);
+        if (len >= buffer.len) return "";
+
+        const text = buffer[0..len];
+        if (!std.unicode.utf8ValidateSlice(text)) return "";
+        if (len == 1 and (text[0] < 0x20 or text[0] == 0x7F)) return "";
+
+        return text;
     }
 
     fn isModActive(
@@ -459,4 +497,9 @@ test "Xkb resolves unmodified logical keys and repeat flags" {
     );
     try std.testing.expect(xkb.keyRepeats(30));
     try std.testing.expect(!xkb.keyRepeats(42));
+
+    // Direct UTF-8 text reflects active Shift ('A'), while Enter is filtered.
+    var utf8_buf: [64]u8 = @splat(0);
+    try std.testing.expectEqualStrings("A", xkb.translateText(30, &utf8_buf));
+    try std.testing.expectEqualStrings("", xkb.translateText(28, &utf8_buf));
 }

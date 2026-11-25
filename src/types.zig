@@ -40,6 +40,20 @@ pub const Size = struct {
     }
 };
 
+pub const Rect = struct {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+
+    pub fn eql(self: Rect, other: Rect) bool {
+        return self.x == other.x and
+            self.y == other.y and
+            self.width == other.width and
+            self.height == other.height;
+    }
+};
+
 pub const PixelSize = struct {
     width: u32,
     height: u32,
@@ -325,6 +339,51 @@ pub const FocusChanged = struct {
     focused: bool,
 };
 
+pub const TextInputPurpose = enum {
+    email,
+    normal,
+    number,
+    password,
+    phone,
+    pin,
+    url,
+};
+
+pub const AutoCapitalization = enum {
+    all,
+    none,
+    sentences,
+    words,
+};
+
+pub const TextInputConfig = struct {
+    purpose: TextInputPurpose = .normal,
+    multiline: bool = false,
+    completion: bool = false,
+    spellcheck: bool = false,
+    auto_capitalization: AutoCapitalization = .none,
+};
+
+pub const PreeditCursor = struct {
+    begin: usize,
+    end: usize,
+
+    pub fn eql(self: PreeditCursor, other: PreeditCursor) bool {
+        return self.begin == other.begin and self.end == other.end;
+    }
+};
+
+pub const TextCommitEvent = struct {
+    window: WindowId,
+    text: []const u8,
+};
+
+pub const TextPreeditEvent = struct {
+    window: WindowId,
+    text: []const u8,
+    cursor: ?PreeditCursor = null,
+};
+
 pub const PointerEvent = struct {
     window: WindowId,
     position: Point,
@@ -358,6 +417,8 @@ pub const Event = union(enum) {
     pointer_moved: PointerEvent,
     pointer_wheel: PointerWheelEvent,
     quit_requested: void,
+    text_committed: TextCommitEvent,
+    text_preedit: TextPreeditEvent,
     wake: void,
 
     pub fn windowId(self: Event) ?WindowId {
@@ -372,6 +433,8 @@ pub const Event = union(enum) {
             .pointer_left => |id| id,
             .pointer_moved => |ev| ev.window,
             .pointer_wheel => |ev| ev.window,
+            .text_committed => |ev| ev.window,
+            .text_preedit => |ev| ev.window,
             .quit_requested, .wake => null,
         };
     }

@@ -14,6 +14,7 @@ const Point = root.Point;
 const PointerButton = root.PointerButton;
 const PointerButtonEvent = root.PointerButtonEvent;
 const PointerWheelEvent = root.PointerWheelEvent;
+const PreeditCursor = root.PreeditCursor;
 const Waker = root.Waker;
 const WheelUnit = root.WheelUnit;
 const WindowId = root.WindowId;
@@ -88,6 +89,17 @@ const TestHandler = struct {
     }),
     key_count: usize = 0,
     repeat_count: usize = 0,
+    preedit_buf: [64]u8 = @splat(0),
+    preedit_len: usize = 0,
+    preedit_cursor: ?PreeditCursor = null,
+    preedit_count: usize = 0,
+    preedit_cleared: bool = false,
+    cleared_before_ime_commit: bool = false,
+    commit_buf: [64]u8 = @splat(0),
+    commit_len: usize = 0,
+    commit_count: usize = 0,
+    direct_commit_seen: bool = false,
+    ime_commit_seen: bool = false,
     spawned_waker: bool = false,
 
     pub fn onEvent(self: *TestHandler, app: *App, event: Event) void {
@@ -162,6 +174,36 @@ const TestHandler = struct {
                 }
             },
             .quit_requested => {},
+            .text_committed => |ev| {
+                if (!ev.window.eql(self.window_id)) return;
+                self.commit_count += 1;
+                if (std.mem.eql(u8, ev.text, "A"))
+                    self.direct_commit_seen = true;
+                if (std.mem.eql(u8, ev.text, "日本語")) {
+                    self.ime_commit_seen = true;
+                    self.cleared_before_ime_commit = self.preedit_cleared;
+                    @memcpy(self.commit_buf[0..ev.text.len], ev.text);
+                    self.commit_len = ev.text.len;
+                    app.setCursorRect(self.window_id, .{
+                        .x = 120.0,
+                        .y = 90.0,
+                        .width = 2.0,
+                        .height = 20.0,
+                    }) catch return;
+                    app.endTextInput(self.window_id) catch return;
+                }
+            },
+            .text_preedit => |ev| {
+                if (!ev.window.eql(self.window_id)) return;
+                self.preedit_count += 1;
+                if (ev.text.len > 0 and ev.text.len <= self.preedit_buf.len) {
+                    @memcpy(self.preedit_buf[0..ev.text.len], ev.text);
+                    self.preedit_len = ev.text.len;
+                    self.preedit_cursor = ev.cursor;
+                } else if (ev.text.len == 0) {
+                    self.preedit_cleared = true;
+                }
+            },
             .wake => {
                 self.wake_count += 1;
             },
@@ -183,6 +225,17 @@ const TrackedIds = struct {
     cursor_shape_device_id: u32 = 0,
     cursor_shape_serial: u32 = 0,
     cursor_shape_value: u32 = 0,
+    text_input_mgr_id: u32 = 0,
+    text_input_id: u32 = 0,
+    text_input_enabled: bool = false,
+    text_input_disabled: bool = false,
+    text_input_hint: u32 = 0,
+    text_input_purpose: u32 = 0,
+    text_input_rect_x: i32 = 0,
+    text_input_rect_y: i32 = 0,
+    text_input_rect_w: i32 = 0,
+    text_input_rect_h: i32 = 0,
+    text_input_commits: u32 = 0,
     xdg_surface_id: u32 = 0,
     xdg_toplevel_id: u32 = 0,
     fractional_scale_id: u32 = 0,
@@ -215,12 +268,29 @@ fn parseClientStream(bytes: []const u8, tracked: *TrackedIds) void {
             if (global_name == 3) tracked.fractional_mgr_id = bound_id;
             if (global_name == 5) tracked.seat_id = bound_id;
             if (global_name == 6) tracked.cursor_shape_mgr_id = bound_id;
+            if (global_name == 7) tracked.text_input_mgr_id = bound_id;
         } else if (sender == tracked.compositor_id and opcode == 0 and payload.len >= 4) {
             tracked.surface_id = std.mem.readInt(u32, payload[0..4], .little);
         } else if (sender == tracked.seat_id and opcode == 0 and payload.len >= 4) {
             tracked.pointer_id = std.mem.readInt(u32, payload[0..4], .little);
         } else if (sender == tracked.seat_id and opcode == 1 and payload.len >= 4) {
             tracked.keyboard_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.text_input_mgr_id and opcode == 1 and payload.len >= 4) {
+            tracked.text_input_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.text_input_id and opcode == 1) {
+            tracked.text_input_enabled = true;
+        } else if (sender == tracked.text_input_id and opcode == 2) {
+            tracked.text_input_disabled = true;
+        } else if (sender == tracked.text_input_id and opcode == 5 and payload.len >= 8) {
+            tracked.text_input_hint = std.mem.readInt(u32, payload[0..4], .little);
+            tracked.text_input_purpose = std.mem.readInt(u32, payload[4..8], .little);
+        } else if (sender == tracked.text_input_id and opcode == 6 and payload.len >= 16) {
+            tracked.text_input_rect_x = std.mem.readInt(i32, payload[0..4], .little);
+            tracked.text_input_rect_y = std.mem.readInt(i32, payload[4..8], .little);
+            tracked.text_input_rect_w = std.mem.readInt(i32, payload[8..12], .little);
+            tracked.text_input_rect_h = std.mem.readInt(i32, payload[12..16], .little);
+        } else if (sender == tracked.text_input_id and opcode == 7) {
+            tracked.text_input_commits += 1;
         } else if (sender == tracked.cursor_shape_mgr_id and opcode == 1 and payload.len >= 4) {
             tracked.cursor_shape_device_id = std.mem.readInt(
                 u32,
@@ -413,12 +483,60 @@ fn f64ToWlFixed(value: f64) u32 {
     return @bitCast(fixed);
 }
 
-const CursorResult = struct {
-    serial: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    shape: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+const ServerResult = struct {
+    cursor_serial: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    cursor_shape: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    ime_hint: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    ime_purpose: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    ime_rect_x: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
+    ime_rect_y: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
+    ime_rect_w: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
+    ime_rect_h: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
+    ime_updated_x: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
+    ime_disable_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
 
-fn mockCompositorThread(server_fd: i32, cursor_result: *CursorResult) void {
+fn sendPreeditEvent(
+    fd: i32,
+    text_input_id: u32,
+    text: []const u8,
+    cursor_begin: i32,
+    cursor_end: i32,
+) !void {
+    var page_buf: [256]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&page_buf);
+    const allocator = fba.allocator();
+
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(allocator);
+    const str_padded = std.mem.alignForward(usize, text.len + 1, 4);
+    const total_len: u16 = @intCast(8 + 4 + str_padded + 8);
+    try appendHeader(&msg, allocator, text_input_id, 2, total_len);
+    try appendString(&msg, allocator, text);
+    try appendU32(&msg, allocator, @bitCast(cursor_begin));
+    try appendU32(&msg, allocator, @bitCast(cursor_end));
+    writeAll(fd, msg.items);
+}
+
+fn sendCommitStringEvent(
+    fd: i32,
+    text_input_id: u32,
+    text: []const u8,
+) !void {
+    var page_buf: [256]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&page_buf);
+    const allocator = fba.allocator();
+
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(allocator);
+    const str_padded = std.mem.alignForward(usize, text.len + 1, 4);
+    const total_len: u16 = @intCast(8 + 4 + str_padded);
+    try appendHeader(&msg, allocator, text_input_id, 3, total_len);
+    try appendString(&msg, allocator, text);
+    writeAll(fd, msg.items);
+}
+
+fn mockCompositorThread(server_fd: i32, result: *ServerResult) void {
     defer _ = std.os.linux.close(server_fd);
     var tracked: TrackedIds = .{};
 
@@ -443,11 +561,20 @@ fn mockCompositorThread(server_fd: i32, cursor_result: *CursorResult) void {
         "wp_cursor_shape_manager_v1",
         1,
     ) catch return;
+    sendGlobal(
+        server_fd,
+        tracked.registry_id,
+        7,
+        "zwp_text_input_manager_v3",
+        1,
+    ) catch return;
 
     sendSimpleU32Event(server_fd, tracked.sync_id, 0, 0);
     sendSimpleU32Event(server_fd, 1, 1, tracked.sync_id);
 
-    while (tracked.seat_id == 0 or tracked.cursor_shape_mgr_id == 0)
+    while (tracked.seat_id == 0 or
+        tracked.cursor_shape_mgr_id == 0 or
+        tracked.text_input_id == 0)
         if (!readAndParse(server_fd, &tracked)) return;
 
     // Advertise pointer + keyboard capabilities on wl_seat.
@@ -477,8 +604,8 @@ fn mockCompositorThread(server_fd: i32, cursor_result: *CursorResult) void {
 
     while (tracked.cursor_shape_serial == 0)
         if (!readAndParse(server_fd, &tracked)) return;
-    cursor_result.serial.store(tracked.cursor_shape_serial, .release);
-    cursor_result.shape.store(tracked.cursor_shape_value, .release);
+    result.cursor_serial.store(tracked.cursor_shape_serial, .release);
+    result.cursor_shape.store(tracked.cursor_shape_value, .release);
 
     sendWordsEvent(server_fd, tracked.pointer_id, 2, &.{
         1,
@@ -545,6 +672,35 @@ fn mockCompositorThread(server_fd: i32, cursor_result: *CursorResult) void {
         tracked.surface_id,
     });
 
+    // IME enter -> wait for enable/content_type/cursor_rect/commit -> preedit -> commit.
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 0, tracked.surface_id);
+    while (!tracked.text_input_enabled or tracked.text_input_commits == 0)
+        if (!readAndParse(server_fd, &tracked)) return;
+
+    result.ime_hint.store(tracked.text_input_hint, .release);
+    result.ime_purpose.store(tracked.text_input_purpose, .release);
+    result.ime_rect_x.store(tracked.text_input_rect_x, .release);
+    result.ime_rect_y.store(tracked.text_input_rect_y, .release);
+    result.ime_rect_w.store(tracked.text_input_rect_w, .release);
+    result.ime_rect_h.store(tracked.text_input_rect_h, .release);
+
+    sendPreeditEvent(server_fd, tracked.text_input_id, "にほんご", 0, 12) catch return;
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 5, tracked.text_input_commits);
+
+    sendCommitStringEvent(server_fd, tracked.text_input_id, "日本語") catch return;
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 5, tracked.text_input_commits);
+
+    while (!tracked.text_input_disabled or tracked.text_input_commits < 3)
+        if (!readAndParse(server_fd, &tracked)) return;
+
+    result.ime_updated_x.store(tracked.text_input_rect_x, .release);
+    result.ime_disable_count.store(
+        if (tracked.text_input_disabled) 1 else 0,
+        .release,
+    );
+
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 1, tracked.surface_id);
+
     sendSimpleU32Event(server_fd, tracked.fractional_scale_id, 0, 240);
     sendToplevelConfigure(server_fd, tracked.xdg_toplevel_id, 1000, 700);
     sendSimpleU32Event(server_fd, tracked.xdg_surface_id, 0, 101);
@@ -569,11 +725,11 @@ test "wayland lifecycle over socketpair" {
     const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, sock_type, 0, &pair);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
 
-    var cursor_result: CursorResult = .{};
+    var server_result: ServerResult = .{};
     const server_thread = try std.Thread.spawn(
         .{},
         mockCompositorThread,
-        .{ pair[0], &cursor_result },
+        .{ pair[0], &server_result },
     );
     defer server_thread.join();
 
@@ -585,6 +741,18 @@ test "wayland lifecycle over socketpair" {
         .app_id = "dev.kumiki.test",
         .width = 640,
         .height = 480,
+    });
+    try app.beginTextInput(win_id, .{
+        .purpose = .normal,
+        .multiline = true,
+        .completion = true,
+        .auto_capitalization = .sentences,
+    });
+    try app.setCursorRect(win_id, .{
+        .x = 42.4,
+        .y = 88.6,
+        .width = 2.0,
+        .height = 18.0,
     });
     const native = try app.nativeHandle(win_id);
     switch (native) {
@@ -655,8 +823,46 @@ test "wayland lifecycle over socketpair" {
         handler.wheel_events[1].delta_y,
     );
 
-    try std.testing.expectEqual(@as(u32, 10), cursor_result.serial.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 1), cursor_result.shape.load(.acquire));
+    try std.testing.expectEqual(
+        @as(u32, 10),
+        server_result.cursor_serial.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.cursor_shape.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0x205),
+        server_result.ime_hint.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        server_result.ime_purpose.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 42),
+        server_result.ime_rect_x.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 89),
+        server_result.ime_rect_y.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 2),
+        server_result.ime_rect_w.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 18),
+        server_result.ime_rect_h.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 120),
+        server_result.ime_updated_x.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.ime_disable_count.load(.acquire),
+    );
 
     try std.testing.expectEqual(@as(usize, 1), handler.leave_count);
     try std.testing.expectEqual(@as(usize, 1), handler.focus_gained);
@@ -678,7 +884,27 @@ test "wayland lifecycle over socketpair" {
             LogicalKey{ .character = 'a' },
             handler.key_events[0].logical,
         );
+        try std.testing.expect(handler.direct_commit_seen);
     }
+    try std.testing.expect(handler.preedit_count >= 2);
+    try std.testing.expectEqualStrings(
+        "にほんご",
+        handler.preedit_buf[0..handler.preedit_len],
+    );
+    try std.testing.expectEqual(
+        @as(?PreeditCursor, .{
+            .begin = 0,
+            .end = 12,
+        }),
+        handler.preedit_cursor,
+    );
+    try std.testing.expect(handler.preedit_cleared);
+    try std.testing.expect(handler.cleared_before_ime_commit);
+    try std.testing.expect(handler.ime_commit_seen);
+    try std.testing.expectEqualStrings(
+        "日本語",
+        handler.commit_buf[0..handler.commit_len],
+    );
     try std.testing.expectEqual(@as(usize, 1), handler.frame_count);
     try std.testing.expectEqual(@as(usize, 1), handler.close_count);
     try std.testing.expectError(error.InvalidWindow, app.metrics(win_id));

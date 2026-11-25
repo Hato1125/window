@@ -3,6 +3,7 @@ const std = @import("std");
 
 const slot_map = @import("slot_map.zig");
 pub const types = @import("types.zig");
+pub const AutoCapitalization = types.AutoCapitalization;
 pub const ButtonState = types.ButtonState;
 pub const computePixelSize = types.computePixelSize;
 pub const Error = types.Error;
@@ -24,7 +25,13 @@ pub const PointerButton = types.PointerButton;
 pub const PointerButtonEvent = types.PointerButtonEvent;
 pub const PointerEvent = types.PointerEvent;
 pub const PointerWheelEvent = types.PointerWheelEvent;
+pub const PreeditCursor = types.PreeditCursor;
+pub const Rect = types.Rect;
 pub const Size = types.Size;
+pub const TextCommitEvent = types.TextCommitEvent;
+pub const TextInputConfig = types.TextInputConfig;
+pub const TextInputPurpose = types.TextInputPurpose;
+pub const TextPreeditEvent = types.TextPreeditEvent;
 pub const WaylandHandle = types.WaylandHandle;
 pub const WheelUnit = types.WheelUnit;
 pub const WindowConfig = types.WindowConfig;
@@ -121,6 +128,31 @@ pub const App = struct {
         return switch (self.impl) {
             .unsupported => error.UnsupportedPlatform,
             .wayland => |*backend| backend.nativeHandle(id),
+        };
+    }
+
+    pub fn beginTextInput(
+        self: *App,
+        id: WindowId,
+        config: TextInputConfig,
+    ) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.beginTextInput(id, config),
+        };
+    }
+
+    pub fn endTextInput(self: *App, id: WindowId) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.endTextInput(id),
+        };
+    }
+
+    pub fn setCursorRect(self: *App, id: WindowId, rect: Rect) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.setCursorRect(id, rect),
         };
     }
 
