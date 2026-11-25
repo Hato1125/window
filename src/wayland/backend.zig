@@ -1,6 +1,8 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
+const cursor_mod = @import("cursor.zig");
+const FallbackCursor = cursor_mod.FallbackCursor;
 const protocol = @import("protocol.zig");
 const Client = protocol.Client;
 const WlArgument = protocol.WlArgument;
@@ -209,10 +211,15 @@ const State = struct {
 
     registry: *WlProxy,
     compositor: ?*WlProxy = null,
+    shm: ?*WlProxy = null,
     wm_base: ?*WlProxy = null,
     fractional_manager: ?*WlProxy = null,
     viewporter: ?*WlProxy = null,
     decoration_manager: ?*WlProxy = null,
+    cursor_shape_manager: ?*WlProxy = null,
+    cursor_shape_device: ?*WlProxy = null,
+    fallback_cursor: ?FallbackCursor = null,
+    fallback_cursor_tried: bool = false,
     seat: ?*WlProxy = null,
     seat_global_name: u32 = 0,
     pointer: ?*WlProxy = null,
@@ -731,6 +738,14 @@ pub const Backend = struct {
 };
 
 fn releasePointer(state: *State) void {
+    if (state.cursor_shape_device) |device| {
+        state.client.marshalDestroy(
+            device,
+            protocol.cursor_shape_device_destroy,
+        );
+        state.cursor_shape_device = null;
+    }
+
     const pointer = state.pointer orelse return;
     state.pointer = null;
 
@@ -764,6 +779,11 @@ fn cleanupGlobals(state: *State) void {
 
     releaseSeat(state);
 
+    if (state.fallback_cursor) |*cursor| {
+        cursor.deinit(client);
+        state.fallback_cursor = null;
+    }
+
     for (state.outputs.items) |output| {
         if (client.proxyGetVersion(output.proxy) >= 3)
             client.marshalDestroy(output.proxy, protocol.wl_output_release)
@@ -773,6 +793,8 @@ fn cleanupGlobals(state: *State) void {
     }
     state.outputs.deinit(state.allocator);
 
+    if (state.cursor_shape_manager) |mgr|
+        client.marshalDestroy(mgr, protocol.cursor_shape_mgr_destroy);
     if (state.decoration_manager) |mgr|
         client.marshalDestroy(mgr, protocol.decoration_manager_destroy);
     if (state.fractional_manager) |mgr|
@@ -781,6 +803,7 @@ fn cleanupGlobals(state: *State) void {
         client.marshalDestroy(vp, protocol.viewporter_destroy);
     if (state.wm_base) |wm|
         client.marshalDestroy(wm, protocol.xdg_wm_base_destroy);
+    if (state.shm) |shm| client.proxyDestroy(shm);
     if (state.compositor) |comp| client.proxyDestroy(comp);
     client.proxyDestroy(state.registry);
 }
@@ -887,6 +910,20 @@ fn bindGlobal(
         try client.addDispatcher(seat, onSeatEvent, state);
         state.seat = seat;
         state.seat_global_name = name;
+    } else if (std.mem.eql(u8, iface_name, "wp_cursor_shape_manager_v1")) {
+        state.cursor_shape_manager = try client.bindRegistry(
+            state.registry,
+            name,
+            &tables.cursor_shape_manager,
+            1,
+        );
+    } else if (std.mem.eql(u8, iface_name, "wl_shm") and state.shm == null) {
+        state.shm = try client.bindRegistry(
+            state.registry,
+            name,
+            tables.core.wl_shm,
+            1,
+        );
     }
 }
 
@@ -1161,6 +1198,51 @@ fn mapPointerButton(raw_button: u32) PointerButton {
     };
 }
 
+fn applyDefaultCursor(state: *State, serial: u32) void {
+    const pointer = state.pointer orelse return;
+    if (state.cursor_shape_manager) |mgr| {
+        if (state.cursor_shape_device == null) {
+            var args: [2]WlArgument = .{
+                .{ .new_id = 0 },
+                .{ .object = @ptrCast(pointer) },
+            };
+            state.cursor_shape_device = state.client.marshalConstructor(
+                mgr,
+                protocol.cursor_shape_mgr_get_pointer,
+                &state.client.tables.cursor_shape_device,
+                &args,
+            ) catch null;
+        }
+        if (state.cursor_shape_device) |device| {
+            var shape_args: [2]WlArgument = .{
+                .{ .uint = serial },
+                .{ .uint = protocol.cursor_shape_default },
+            };
+            state.client.marshal(
+                device,
+                protocol.cursor_shape_device_set_shape,
+                &shape_args,
+            );
+            return;
+        }
+    }
+
+    if (!state.fallback_cursor_tried) {
+        state.fallback_cursor_tried = true;
+        if (state.compositor) |compositor| {
+            if (state.shm) |shm| {
+                state.fallback_cursor = FallbackCursor.init(
+                    &state.client,
+                    compositor,
+                    shm,
+                ) catch null;
+            }
+        }
+    }
+    if (state.fallback_cursor) |*cursor|
+        cursor.applyDefault(&state.client, pointer, serial);
+}
+
 fn onPointerEvent(
     impl: ?*const anyopaque,
     target: ?*anyopaque,
@@ -1186,6 +1268,7 @@ fn onPointerEvent(
             .y = protocol.wlFixedToF64(args[3].fixed),
         };
         state.pending_wheel.reset();
+        applyDefaultCursor(state, args[0].uint);
         state.enqueueEvent(.{
             .pointer_entered = .{
                 .window = win_id,

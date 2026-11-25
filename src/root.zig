@@ -26,6 +26,7 @@ pub const WindowsHandle = types.WindowsHandle;
 const waker_mod = @import("waker.zig");
 pub const Waker = waker_mod.Waker;
 const wayland_backend = @import("wayland/backend.zig");
+const wayland_cursor = @import("wayland/cursor.zig");
 const wayland_protocol = @import("wayland/protocol.zig");
 const wire_test = @import("wayland/wire_test.zig");
 
@@ -128,6 +129,7 @@ test {
     _ = types;
     _ = waker_mod;
     _ = wayland_backend;
+    _ = wayland_cursor;
     _ = wayland_protocol;
     _ = wire_test;
     std.testing.refAllDecls(@This());

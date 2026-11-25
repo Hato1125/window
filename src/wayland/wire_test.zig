@@ -145,6 +145,10 @@ const TrackedIds = struct {
     fractional_mgr_id: u32 = 0,
     seat_id: u32 = 0,
     pointer_id: u32 = 0,
+    cursor_shape_mgr_id: u32 = 0,
+    cursor_shape_device_id: u32 = 0,
+    cursor_shape_serial: u32 = 0,
+    cursor_shape_value: u32 = 0,
     xdg_surface_id: u32 = 0,
     xdg_toplevel_id: u32 = 0,
     fractional_scale_id: u32 = 0,
@@ -176,10 +180,28 @@ fn parseClientStream(bytes: []const u8, tracked: *TrackedIds) void {
             if (global_name == 2) tracked.wm_base_id = bound_id;
             if (global_name == 3) tracked.fractional_mgr_id = bound_id;
             if (global_name == 5) tracked.seat_id = bound_id;
+            if (global_name == 6) tracked.cursor_shape_mgr_id = bound_id;
         } else if (sender == tracked.compositor_id and opcode == 0 and payload.len >= 4) {
             tracked.surface_id = std.mem.readInt(u32, payload[0..4], .little);
         } else if (sender == tracked.seat_id and opcode == 0 and payload.len >= 4) {
             tracked.pointer_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.cursor_shape_mgr_id and opcode == 1 and payload.len >= 4) {
+            tracked.cursor_shape_device_id = std.mem.readInt(
+                u32,
+                payload[0..4],
+                .little,
+            );
+        } else if (sender == tracked.cursor_shape_device_id and opcode == 1 and payload.len >= 8) {
+            tracked.cursor_shape_serial = std.mem.readInt(
+                u32,
+                payload[0..4],
+                .little,
+            );
+            tracked.cursor_shape_value = std.mem.readInt(
+                u32,
+                payload[4..8],
+                .little,
+            );
         } else if (sender == tracked.wm_base_id and opcode == 2 and payload.len >= 4) {
             tracked.xdg_surface_id = std.mem.readInt(
                 u32,
@@ -355,7 +377,12 @@ fn f64ToWlFixed(value: f64) u32 {
     return @bitCast(fixed);
 }
 
-fn mockCompositorThread(server_fd: i32) void {
+const CursorResult = struct {
+    serial: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    shape: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
+fn mockCompositorThread(server_fd: i32, cursor_result: *CursorResult) void {
     defer _ = std.os.linux.close(server_fd);
     var tracked: TrackedIds = .{};
 
@@ -373,11 +400,18 @@ fn mockCompositorThread(server_fd: i32) void {
     ) catch return;
     sendGlobal(server_fd, tracked.registry_id, 4, "wp_viewporter", 1) catch return;
     sendGlobal(server_fd, tracked.registry_id, 5, "wl_seat", 8) catch return;
+    sendGlobal(
+        server_fd,
+        tracked.registry_id,
+        6,
+        "wp_cursor_shape_manager_v1",
+        1,
+    ) catch return;
 
     sendSimpleU32Event(server_fd, tracked.sync_id, 0, 0);
     sendSimpleU32Event(server_fd, 1, 1, tracked.sync_id);
 
-    while (tracked.seat_id == 0)
+    while (tracked.seat_id == 0 or tracked.cursor_shape_mgr_id == 0)
         if (!readAndParse(server_fd, &tracked)) return;
 
     // Advertise pointer capability on wl_seat.
@@ -403,6 +437,11 @@ fn mockCompositorThread(server_fd: i32) void {
         f64ToWlFixed(34.25),
     });
     sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    while (tracked.cursor_shape_serial == 0)
+        if (!readAndParse(server_fd, &tracked)) return;
+    cursor_result.serial.store(tracked.cursor_shape_serial, .release);
+    cursor_result.shape.store(tracked.cursor_shape_value, .release);
 
     sendWordsEvent(server_fd, tracked.pointer_id, 2, &.{
         1,
@@ -471,10 +510,11 @@ test "wayland lifecycle over socketpair" {
     const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, sock_type, 0, &pair);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
 
+    var cursor_result: CursorResult = .{};
     const server_thread = try std.Thread.spawn(
         .{},
         mockCompositorThread,
-        .{pair[0]},
+        .{ pair[0], &cursor_result },
     );
     defer server_thread.join();
 
@@ -555,6 +595,9 @@ test "wayland lifecycle over socketpair" {
         @as(f64, -8.5),
         handler.wheel_events[1].delta_y,
     );
+
+    try std.testing.expectEqual(@as(u32, 10), cursor_result.serial.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), cursor_result.shape.load(.acquire));
 
     try std.testing.expectEqual(@as(usize, 1), handler.leave_count);
     try std.testing.expectEqual(@as(usize, 1), handler.frame_count);

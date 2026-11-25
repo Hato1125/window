@@ -56,9 +56,12 @@ pub const wl_registry_bind: u32 = 0;
 pub const wl_compositor_create_surface: u32 = 0;
 
 pub const wl_surface_destroy: u32 = 0;
+pub const wl_surface_attach: u32 = 1;
+pub const wl_surface_damage: u32 = 2;
 pub const wl_surface_frame: u32 = 3;
 pub const wl_surface_commit: u32 = 6;
 pub const wl_surface_set_buffer_scale: u32 = 8;
+pub const wl_surface_damage_buffer: u32 = 9;
 
 pub const wl_surface_event_enter: u32 = 0;
 pub const wl_surface_event_leave: u32 = 1;
@@ -138,6 +141,12 @@ pub const toplevel_decoration_destroy: u32 = 0;
 pub const toplevel_decoration_set_mode: u32 = 1;
 pub const decoration_mode_server_side: u32 = 2;
 
+pub const cursor_shape_mgr_destroy: u32 = 0;
+pub const cursor_shape_mgr_get_pointer: u32 = 1;
+pub const cursor_shape_device_destroy: u32 = 0;
+pub const cursor_shape_device_set_shape: u32 = 1;
+pub const cursor_shape_default: u32 = 1;
+
 const null_types: [4]?*const WlInterface = .{
     null,
     null,
@@ -152,6 +161,7 @@ pub const CoreInterfaces = struct {
     wl_pointer: *const WlInterface,
     wl_registry: *const WlInterface,
     wl_seat: *const WlInterface,
+    wl_shm: *const WlInterface,
     wl_surface: *const WlInterface,
 };
 
@@ -171,6 +181,8 @@ pub const ProtocolTables = struct {
     types_get_fractional: [2]?*const WlInterface,
     types_get_viewport: [2]?*const WlInterface,
     types_get_decoration: [2]?*const WlInterface,
+    types_get_cursor_pointer: [2]?*const WlInterface,
+    types_get_cursor_tablet: [2]?*const WlInterface,
 
     wm_base_requests: [4]WlMessage,
     wm_base_events: [1]WlMessage,
@@ -189,6 +201,8 @@ pub const ProtocolTables = struct {
     decoration_mgr_requests: [2]WlMessage,
     decoration_requests: [3]WlMessage,
     decoration_events: [1]WlMessage,
+    cursor_shape_mgr_requests: [3]WlMessage,
+    cursor_shape_device_requests: [2]WlMessage,
 
     xdg_wm_base: WlInterface,
     xdg_positioner: WlInterface,
@@ -201,6 +215,8 @@ pub const ProtocolTables = struct {
     viewport: WlInterface,
     decoration_manager: WlInterface,
     toplevel_decoration: WlInterface,
+    cursor_shape_manager: WlInterface,
+    cursor_shape_device: WlInterface,
 
     pub fn initInPlace(self: *ProtocolTables, core: CoreInterfaces) void {
         self.core = core;
@@ -248,6 +264,14 @@ pub const ProtocolTables = struct {
         self.types_get_decoration = .{
             &self.toplevel_decoration,
             &self.xdg_toplevel,
+        };
+        self.types_get_cursor_pointer = .{
+            &self.cursor_shape_device,
+            core.wl_pointer,
+        };
+        self.types_get_cursor_tablet = .{
+            &self.cursor_shape_device,
+            null,
         };
 
         self.wm_base_requests = .{
@@ -352,6 +376,16 @@ pub const ProtocolTables = struct {
             msg("configure", "u", &null_types),
         };
 
+        self.cursor_shape_mgr_requests = .{
+            msg("destroy", "", &null_types),
+            msg("get_pointer", "no", &self.types_get_cursor_pointer),
+            msg("get_tablet_tool_v2", "no", &self.types_get_cursor_tablet),
+        };
+        self.cursor_shape_device_requests = .{
+            msg("destroy", "", &null_types),
+            msg("set_shape", "uu", &null_types),
+        };
+
         self.xdg_wm_base = iface(
             "xdg_wm_base",
             7,
@@ -417,6 +451,18 @@ pub const ProtocolTables = struct {
             2,
             &self.decoration_requests,
             &self.decoration_events,
+        );
+        self.cursor_shape_manager = iface(
+            "wp_cursor_shape_manager_v1",
+            1,
+            &self.cursor_shape_mgr_requests,
+            &.{},
+        );
+        self.cursor_shape_device = iface(
+            "wp_cursor_shape_device_v1",
+            1,
+            &self.cursor_shape_device_requests,
+            &.{},
         );
     }
 };
@@ -525,6 +571,11 @@ pub const Client = struct {
                 *const WlInterface,
                 handle,
                 "wl_seat_interface",
+            ),
+            .wl_shm = try loadSymbol(
+                *const WlInterface,
+                handle,
+                "wl_shm_interface",
             ),
             .wl_surface = try loadSymbol(
                 *const WlInterface,
