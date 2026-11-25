@@ -5,7 +5,11 @@ const root = @import("../root.zig");
 const App = root.App;
 const ButtonState = root.ButtonState;
 const Event = root.Event;
+const KeyEvent = root.KeyEvent;
+const KeyState = root.KeyState;
+const LogicalKey = root.LogicalKey;
 const Metrics = root.Metrics;
+const PhysicalKey = root.PhysicalKey;
 const Point = root.Point;
 const PointerButton = root.PointerButton;
 const PointerButtonEvent = root.PointerButtonEvent;
@@ -70,6 +74,20 @@ const TestHandler = struct {
     }),
     wheel_count: usize = 0,
     leave_count: usize = 0,
+    focus_gained: usize = 0,
+    focus_lost: usize = 0,
+    key_events: [8]KeyEvent = @splat(.{
+        .window = .{
+            .index = 0,
+            .generation = 0,
+        },
+        .physical = .unidentified,
+        .logical = .{ .named = .unidentified },
+        .state = .released,
+        .modifiers = .{},
+    }),
+    key_count: usize = 0,
+    repeat_count: usize = 0,
     spawned_waker: bool = false,
 
     pub fn onEvent(self: *TestHandler, app: *App, event: Event) void {
@@ -79,6 +97,13 @@ const TestHandler = struct {
                 self.close_count += 1;
                 app.closeWindow(win_id) catch return;
                 app.quit();
+            },
+            .focus_changed => |changed| {
+                if (!changed.window.eql(self.window_id)) return;
+                if (changed.focused)
+                    self.focus_gained += 1
+                else
+                    self.focus_lost += 1;
             },
             .frame => |win_id| {
                 if (!win_id.eql(self.window_id)) return;
@@ -91,6 +116,14 @@ const TestHandler = struct {
                         .{self.waker},
                     ) catch return;
                     thread.detach();
+                }
+            },
+            .key => |ev| {
+                if (!ev.window.eql(self.window_id)) return;
+                if (ev.state == .repeated) self.repeat_count += 1;
+                if (self.key_count < self.key_events.len) {
+                    self.key_events[self.key_count] = ev;
+                    self.key_count += 1;
                 }
             },
             .metrics_changed => |changed| {
@@ -145,6 +178,7 @@ const TrackedIds = struct {
     fractional_mgr_id: u32 = 0,
     seat_id: u32 = 0,
     pointer_id: u32 = 0,
+    keyboard_id: u32 = 0,
     cursor_shape_mgr_id: u32 = 0,
     cursor_shape_device_id: u32 = 0,
     cursor_shape_serial: u32 = 0,
@@ -185,6 +219,8 @@ fn parseClientStream(bytes: []const u8, tracked: *TrackedIds) void {
             tracked.surface_id = std.mem.readInt(u32, payload[0..4], .little);
         } else if (sender == tracked.seat_id and opcode == 0 and payload.len >= 4) {
             tracked.pointer_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.seat_id and opcode == 1 and payload.len >= 4) {
+            tracked.keyboard_id = std.mem.readInt(u32, payload[0..4], .little);
         } else if (sender == tracked.cursor_shape_mgr_id and opcode == 1 and payload.len >= 4) {
             tracked.cursor_shape_device_id = std.mem.readInt(
                 u32,
@@ -414,12 +450,13 @@ fn mockCompositorThread(server_fd: i32, cursor_result: *CursorResult) void {
     while (tracked.seat_id == 0 or tracked.cursor_shape_mgr_id == 0)
         if (!readAndParse(server_fd, &tracked)) return;
 
-    // Advertise pointer capability on wl_seat.
-    sendSimpleU32Event(server_fd, tracked.seat_id, 0, 1);
+    // Advertise pointer + keyboard capabilities on wl_seat.
+    sendSimpleU32Event(server_fd, tracked.seat_id, 0, 3);
 
     while (tracked.xdg_toplevel_id == 0 or
         tracked.fractional_scale_id == 0 or
-        tracked.pointer_id == 0)
+        tracked.pointer_id == 0 or
+        tracked.keyboard_id == 0)
         if (!readAndParse(server_fd, &tracked)) return;
 
     sendSimpleU32Event(server_fd, tracked.fractional_scale_id, 0, 180);
@@ -485,6 +522,28 @@ fn mockCompositorThread(server_fd: i32, cursor_result: *CursorResult) void {
         tracked.surface_id,
     });
     sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    // Keyboard repeat_info -> enter -> Shift mod -> KEY_A press -> repeat -> release -> leave.
+    sendWordsEvent(server_fd, tracked.keyboard_id, 5, &.{ 100, 15 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 1, &.{
+        20,
+        tracked.surface_id,
+        0,
+    });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 4, &.{ 21, 1, 0, 0, 0 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 22, 10, 30, 1 });
+
+    var wait_ts: std.os.linux.timespec = .{
+        .sec = 0,
+        .nsec = 45 * std.time.ns_per_ms,
+    };
+    _ = std.os.linux.nanosleep(&wait_ts, null);
+
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 23, 55, 30, 0 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 2, &.{
+        24,
+        tracked.surface_id,
+    });
 
     sendSimpleU32Event(server_fd, tracked.fractional_scale_id, 0, 240);
     sendToplevelConfigure(server_fd, tracked.xdg_toplevel_id, 1000, 700);
@@ -600,6 +659,26 @@ test "wayland lifecycle over socketpair" {
     try std.testing.expectEqual(@as(u32, 1), cursor_result.shape.load(.acquire));
 
     try std.testing.expectEqual(@as(usize, 1), handler.leave_count);
+    try std.testing.expectEqual(@as(usize, 1), handler.focus_gained);
+    try std.testing.expectEqual(@as(usize, 1), handler.focus_lost);
+    try std.testing.expect(handler.key_count >= 3);
+    try std.testing.expect(handler.repeat_count >= 1);
+    try std.testing.expectEqual(
+        PhysicalKey.key_a,
+        handler.key_events[0].physical,
+    );
+    try std.testing.expectEqual(
+        KeyState.pressed,
+        handler.key_events[0].state,
+    );
+    if (std.c.dlopen("libxkbcommon.so.0", .{ .LAZY = true })) |xkb_probe| {
+        _ = std.c.dlclose(xkb_probe);
+        try std.testing.expect(handler.key_events[0].modifiers.shift);
+        try std.testing.expectEqual(
+            LogicalKey{ .character = 'a' },
+            handler.key_events[0].logical,
+        );
+    }
     try std.testing.expectEqual(@as(usize, 1), handler.frame_count);
     try std.testing.expectEqual(@as(usize, 1), handler.close_count);
     try std.testing.expectError(error.InvalidWindow, app.metrics(win_id));

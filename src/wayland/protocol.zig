@@ -71,9 +71,23 @@ pub const wl_output_release: u32 = 0;
 pub const wl_output_event_scale: u32 = 3;
 
 pub const wl_seat_get_pointer: u32 = 0;
+pub const wl_seat_get_keyboard: u32 = 1;
 pub const wl_seat_release: u32 = 3;
 pub const wl_seat_event_capabilities: u32 = 0;
 pub const seat_capability_pointer: u32 = 1;
+pub const seat_capability_keyboard: u32 = 2;
+
+pub const wl_keyboard_release: u32 = 0;
+pub const wl_keyboard_event_keymap: u32 = 0;
+pub const wl_keyboard_event_enter: u32 = 1;
+pub const wl_keyboard_event_leave: u32 = 2;
+pub const wl_keyboard_event_key: u32 = 3;
+pub const wl_keyboard_event_modifiers: u32 = 4;
+pub const wl_keyboard_event_repeat: u32 = 5;
+
+pub const keyboard_keymap_xkb_v1: u32 = 1;
+pub const keyboard_key_released: u32 = 0;
+pub const keyboard_key_pressed: u32 = 1;
 
 pub const wl_pointer_set_cursor: u32 = 0;
 pub const wl_pointer_release: u32 = 1;
@@ -157,6 +171,7 @@ const null_types: [4]?*const WlInterface = .{
 pub const CoreInterfaces = struct {
     wl_callback: *const WlInterface,
     wl_compositor: *const WlInterface,
+    wl_keyboard: *const WlInterface,
     wl_output: *const WlInterface,
     wl_pointer: *const WlInterface,
     wl_registry: *const WlInterface,
@@ -551,6 +566,11 @@ pub const Client = struct {
                 *const WlInterface,
                 handle,
                 "wl_compositor_interface",
+            ),
+            .wl_keyboard = try loadSymbol(
+                *const WlInterface,
+                handle,
+                "wl_keyboard_interface",
             ),
             .wl_output = try loadSymbol(
                 *const WlInterface,

@@ -15,8 +15,12 @@ const types = @import("../types.zig");
 const ButtonState = types.ButtonState;
 const Error = types.Error;
 const Event = types.Event;
+const KeyState = types.KeyState;
+const LogicalKey = types.LogicalKey;
 const Metrics = types.Metrics;
+const Modifiers = types.Modifiers;
 const NativeHandle = types.NativeHandle;
+const PhysicalKey = types.PhysicalKey;
 const Point = types.Point;
 const PointerButton = types.PointerButton;
 const WheelUnit = types.WheelUnit;
@@ -25,6 +29,8 @@ const WindowId = types.WindowId;
 const waker_mod = @import("../waker.zig");
 const WakePipe = waker_mod.WakePipe;
 const Waker = waker_mod.Waker;
+const xkb_mod = @import("xkb.zig");
+const Xkb = xkb_mod.Xkb;
 
 const OutputEntry = struct {
     state: *State,
@@ -203,6 +209,24 @@ const PendingWheel = struct {
     }
 };
 
+const RepeatState = struct {
+    window: WindowId,
+    evdev_code: u32,
+    physical: PhysicalKey,
+    next_fire_ns: i128,
+    interval_ns: i128,
+};
+
+fn monotonicNowNs() i128 {
+    var ts: std.os.linux.timespec = .{
+        .sec = 0,
+        .nsec = 0,
+    };
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
 const State = struct {
     allocator: std.mem.Allocator,
     client: Client,
@@ -223,6 +247,8 @@ const State = struct {
     seat: ?*WlProxy = null,
     seat_global_name: u32 = 0,
     pointer: ?*WlProxy = null,
+    keyboard: ?*WlProxy = null,
+    xkb: ?Xkb = null,
 
     pointer_window: ?WindowId = null,
     pointer_surface: ?*WlProxy = null,
@@ -234,6 +260,12 @@ const State = struct {
     pointer_button_serial: u32 = 0,
     pending_wheel: PendingWheel = .{},
 
+    keyboard_window: ?WindowId = null,
+    modifiers: Modifiers = .{},
+    repeat_rate: i32 = 25,
+    repeat_delay_ms: i32 = 600,
+    active_repeat: ?RepeatState = null,
+
     outputs: std.ArrayList(*OutputEntry) = .empty,
     windows: SlotMap(*WindowEntry) = .{},
     pending_events: std.ArrayList(Event) = .empty,
@@ -244,6 +276,46 @@ const State = struct {
         self.pending_events.append(self.allocator, event) catch {
             self.allocation_failed = true;
         };
+    }
+
+    fn nextRepeatTimeoutMs(self: *const State) i32 {
+        const repeat = self.active_repeat orelse return -1;
+        const remaining_ns = repeat.next_fire_ns - monotonicNowNs();
+        if (remaining_ns <= 0) return 0;
+
+        const remaining_ms = @divFloor(
+            remaining_ns + std.time.ns_per_ms - 1,
+            std.time.ns_per_ms,
+        );
+        if (remaining_ms > std.math.maxInt(i32)) return std.math.maxInt(i32);
+
+        return @intCast(remaining_ms);
+    }
+
+    fn fireDueRepeats(self: *State) void {
+        const repeat = &(self.active_repeat orelse return);
+        const now = monotonicNowNs();
+        if (now < repeat.next_fire_ns) return;
+
+        const logical: LogicalKey = if (self.xkb) |*xkb|
+            xkb.translateLogical(repeat.evdev_code)
+        else
+            .{ .named = .unidentified };
+
+        self.enqueueEvent(.{
+            .key = .{
+                .window = repeat.window,
+                .physical = repeat.physical,
+                .logical = logical,
+                .state = .repeated,
+                .modifiers = self.modifiers,
+                .raw_scancode = repeat.evdev_code,
+            },
+        });
+
+        repeat.next_fire_ns += repeat.interval_ns;
+        if (repeat.next_fire_ns < now)
+            repeat.next_fire_ns = now + repeat.interval_ns;
     }
 
     fn findWindowBySurface(self: *const State, surface: *WlProxy) ?WindowId {
@@ -342,6 +414,7 @@ pub const Backend = struct {
             .display = display,
             .wake_pipe = wake_pipe,
             .registry = registry,
+            .xkb = Xkb.init() catch null,
         };
         errdefer cleanupGlobals(state);
 
@@ -562,6 +635,12 @@ pub const Backend = struct {
                 state.pending_wheel.reset();
             }
         }
+        if (state.keyboard_window) |focused| {
+            if (focused.eql(id)) {
+                state.keyboard_window = null;
+                state.active_repeat = null;
+            }
+        }
 
         entry.destroyResources(state.allocator);
         state.allocator.destroy(entry);
@@ -603,6 +682,7 @@ pub const Backend = struct {
         const display_fd = state.client.displayGetFd(state.display);
 
         while (!state.should_quit) {
+            state.fireDueRepeats();
             if (state.client.displayDispatchPending(state.display) < 0)
                 return error.ProtocolError;
             try self.drainEvents(app_ptr, handler);
@@ -620,9 +700,11 @@ pub const Backend = struct {
                     return error.ProtocolError;
             }
 
+            const timeout_ms = state.nextRepeatTimeoutMs();
             if (state.should_quit or
                 self.hasReadyFrame() or
-                state.pending_events.items.len > 0)
+                state.pending_events.items.len > 0 or
+                timeout_ms == 0)
             {
                 state.client.displayCancelRead(state.display);
                 continue;
@@ -644,7 +726,7 @@ pub const Backend = struct {
                 },
             };
 
-            _ = std.posix.poll(&poll_fds, -1) catch {
+            _ = std.posix.poll(&poll_fds, timeout_ms) catch {
                 state.client.displayCancelRead(state.display);
                 return error.SystemResources;
             };
@@ -663,6 +745,7 @@ pub const Backend = struct {
             if ((poll_fds[1].revents & std.posix.POLL.IN) != 0)
                 if (state.wake_pipe.drain()) state.enqueueEvent(.wake);
 
+            state.fireDueRepeats();
             try self.drainEvents(app_ptr, handler);
         }
     }
@@ -762,8 +845,30 @@ fn releasePointer(state: *State) void {
     }
 }
 
+fn releaseKeyboard(state: *State) void {
+    const keyboard = state.keyboard orelse return;
+    state.keyboard = null;
+    state.active_repeat = null;
+
+    if (state.client.proxyGetVersion(keyboard) >= 3)
+        state.client.marshalDestroy(keyboard, protocol.wl_keyboard_release)
+    else
+        state.client.proxyDestroy(keyboard);
+
+    if (state.keyboard_window) |win_id| {
+        state.keyboard_window = null;
+        state.enqueueEvent(.{
+            .focus_changed = .{
+                .window = win_id,
+                .focused = false,
+            },
+        });
+    }
+}
+
 fn releaseSeat(state: *State) void {
     releasePointer(state);
+    releaseKeyboard(state);
     const seat = state.seat orelse return;
     state.seat = null;
     state.seat_global_name = 0;
@@ -778,6 +883,11 @@ fn cleanupGlobals(state: *State) void {
     const client = &state.client;
 
     releaseSeat(state);
+
+    if (state.xkb) |*xkb| {
+        xkb.deinit();
+        state.xkb = null;
+    }
 
     if (state.fallback_cursor) |*cursor| {
         cursor.deinit(client);
@@ -1182,6 +1292,154 @@ fn onSeatEvent(
         }
     } else {
         releasePointer(state);
+    }
+
+    if ((caps & protocol.seat_capability_keyboard) != 0) {
+        if (state.keyboard == null) {
+            var kb_args: [1]WlArgument = .{.{ .new_id = 0 }};
+            const keyboard = state.client.marshalConstructor(
+                seat,
+                protocol.wl_seat_get_keyboard,
+                state.client.tables.core.wl_keyboard,
+                &kb_args,
+            ) catch {
+                state.allocation_failed = true;
+                return 0;
+            };
+            state.client.addDispatcher(
+                keyboard,
+                onKeyboardEvent,
+                state,
+            ) catch {
+                state.client.proxyDestroy(keyboard);
+                state.allocation_failed = true;
+                return 0;
+            };
+            state.keyboard = keyboard;
+        }
+    } else {
+        releaseKeyboard(state);
+    }
+
+    return 0;
+}
+
+fn onKeyboardEvent(
+    impl: ?*const anyopaque,
+    _: ?*anyopaque,
+    opcode: u32,
+    _: *const WlMessage,
+    args: [*]const WlArgument,
+) callconv(.c) c_int {
+    const mutable_raw = @constCast(impl orelse return 0);
+    const state: *State = @ptrCast(@alignCast(mutable_raw));
+
+    if (opcode == protocol.wl_keyboard_event_keymap) {
+        const format = args[0].uint;
+        const fd = args[1].fd;
+        const size = args[2].uint;
+        if (format == protocol.keyboard_keymap_xkb_v1) {
+            if (state.xkb) |*xkb|
+                xkb.loadKeymapFd(fd, size)
+            else
+                _ = std.os.linux.close(fd);
+        } else {
+            _ = std.os.linux.close(fd);
+        }
+    } else if (opcode == protocol.wl_keyboard_event_enter) {
+        const surface_obj = args[1].object orelse return 0;
+        const surface: *WlProxy = @ptrCast(surface_obj);
+        const win_id = state.findWindowBySurface(surface) orelse return 0;
+        state.keyboard_window = win_id;
+        state.active_repeat = null;
+        state.enqueueEvent(.{
+            .focus_changed = .{
+                .window = win_id,
+                .focused = true,
+            },
+        });
+    } else if (opcode == protocol.wl_keyboard_event_leave) {
+        const surface_obj = args[1].object;
+        const leaving_win = if (surface_obj) |obj|
+            state.findWindowBySurface(@ptrCast(obj))
+        else
+            state.keyboard_window;
+        if (state.keyboard_window) |current| {
+            if (leaving_win == null or current.eql(leaving_win.?)) {
+                state.keyboard_window = null;
+                state.active_repeat = null;
+                state.enqueueEvent(.{
+                    .focus_changed = .{
+                        .window = current,
+                        .focused = false,
+                    },
+                });
+            }
+        }
+    } else if (opcode == protocol.wl_keyboard_event_key) {
+        const win_id = state.keyboard_window orelse return 0;
+        const evdev_code = args[2].uint;
+        const raw_state = args[3].uint;
+        const key_state: KeyState =
+            if (raw_state == protocol.keyboard_key_pressed)
+                .pressed
+            else
+                .released;
+        const physical = xkb_mod.mapPhysicalKey(evdev_code);
+        const logical: LogicalKey = if (state.xkb) |*xkb|
+            xkb.translateLogical(evdev_code)
+        else
+            .{ .named = .unidentified };
+
+        state.enqueueEvent(.{
+            .key = .{
+                .window = win_id,
+                .physical = physical,
+                .logical = logical,
+                .state = key_state,
+                .modifiers = state.modifiers,
+                .raw_scancode = evdev_code,
+            },
+        });
+
+        if (key_state == .pressed) {
+            const repeats = if (state.xkb) |*xkb|
+                xkb.keyRepeats(evdev_code)
+            else
+                true;
+            if (repeats and state.repeat_rate > 0) {
+                const delay_ms: i128 = @max(state.repeat_delay_ms, 0);
+                const interval_ns: i128 = @divTrunc(
+                    std.time.ns_per_s,
+                    state.repeat_rate,
+                );
+                state.active_repeat = .{
+                    .window = win_id,
+                    .evdev_code = evdev_code,
+                    .physical = physical,
+                    .next_fire_ns = monotonicNowNs() +
+                        delay_ms * std.time.ns_per_ms,
+                    .interval_ns = @max(interval_ns, 1),
+                };
+            } else {
+                state.active_repeat = null;
+            }
+        } else if (state.active_repeat) |repeat| {
+            if (repeat.evdev_code == evdev_code) state.active_repeat = null;
+        }
+    } else if (opcode == protocol.wl_keyboard_event_modifiers) {
+        if (state.xkb) |*xkb| {
+            state.modifiers = xkb.updateMask(
+                args[1].uint,
+                args[2].uint,
+                args[3].uint,
+                args[4].uint,
+            );
+        }
+    } else if (opcode == protocol.wl_keyboard_event_repeat) {
+        state.repeat_rate = args[0].int;
+        state.repeat_delay_ms = args[1].int;
+        if (state.repeat_rate <= 0) state.active_repeat = null;
     }
 
     return 0;

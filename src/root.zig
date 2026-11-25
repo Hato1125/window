@@ -7,10 +7,17 @@ pub const ButtonState = types.ButtonState;
 pub const computePixelSize = types.computePixelSize;
 pub const Error = types.Error;
 pub const Event = types.Event;
+pub const FocusChanged = types.FocusChanged;
+pub const KeyEvent = types.KeyEvent;
+pub const KeyState = types.KeyState;
+pub const LogicalKey = types.LogicalKey;
 pub const MacosHandle = types.MacosHandle;
 pub const Metrics = types.Metrics;
 pub const MetricsChanged = types.MetricsChanged;
+pub const Modifiers = types.Modifiers;
+pub const NamedKey = types.NamedKey;
 pub const NativeHandle = types.NativeHandle;
+pub const PhysicalKey = types.PhysicalKey;
 pub const PixelSize = types.PixelSize;
 pub const Point = types.Point;
 pub const PointerButton = types.PointerButton;
@@ -28,6 +35,7 @@ pub const Waker = waker_mod.Waker;
 const wayland_backend = @import("wayland/backend.zig");
 const wayland_cursor = @import("wayland/cursor.zig");
 const wayland_protocol = @import("wayland/protocol.zig");
+const wayland_xkb = @import("wayland/xkb.zig");
 const wire_test = @import("wayland/wire_test.zig");
 
 const Impl = union(enum) {
@@ -131,6 +139,7 @@ test {
     _ = wayland_backend;
     _ = wayland_cursor;
     _ = wayland_protocol;
+    _ = wayland_xkb;
     _ = wire_test;
     std.testing.refAllDecls(@This());
 }
