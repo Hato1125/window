@@ -405,7 +405,10 @@ pub const Backend = struct {
             &reg_args,
         );
 
-        const state = try allocator.create(State);
+        const state = allocator.create(State) catch |err| {
+            client.proxyDestroy(registry);
+            return err;
+        };
         errdefer allocator.destroy(state);
 
         state.* = .{
@@ -593,14 +596,14 @@ pub const Backend = struct {
             .metrics = initial_metrics,
         };
 
-        const id = try state.windows.insert(allocator, entry);
-        entry.id = id;
-
         try client.addDispatcher(surface, onSurfaceEvent, entry);
         try client.addDispatcher(xdg_surface, onXdgSurfaceEvent, entry);
         try client.addDispatcher(xdg_toplevel, onXdgToplevelEvent, entry);
         if (fractional) |fs|
             try client.addDispatcher(fs, onFractionalScaleEvent, entry);
+
+        const id = try state.windows.insert(allocator, entry);
+        entry.id = id;
 
         var title_args: [1]WlArgument = .{.{ .string = config.title.ptr }};
         client.marshal(
@@ -812,6 +815,7 @@ pub const Backend = struct {
                 state.client.tables.core.wl_callback,
                 &cb_args,
             );
+            errdefer state.client.proxyDestroy(callback);
             try state.client.addDispatcher(callback, onFrameCallbackEvent, entry);
             entry.frame_callback = callback;
 
@@ -1006,8 +1010,8 @@ fn bindGlobal(
             .global_name = name,
             .proxy = proxy,
         };
-        try state.outputs.append(state.allocator, output);
         try client.addDispatcher(proxy, onOutputEvent, output);
+        try state.outputs.append(state.allocator, output);
     } else if (std.mem.eql(u8, iface_name, "wl_seat") and state.seat == null) {
         const seat = try client.bindRegistry(
             state.registry,
