@@ -1,0 +1,179 @@
+const std = @import("std");
+
+pub const Error = error{
+    ConnectionFailed,
+    InvalidWindow,
+    LibraryNotFound,
+    MissingGlobal,
+    OutOfMemory,
+    ProtocolError,
+    SymbolNotFound,
+    SystemResources,
+    UnsupportedPlatform,
+};
+
+pub const WindowId = packed struct(u64) {
+    index: u32,
+    generation: u32,
+
+    pub fn eql(self: WindowId, other: WindowId) bool {
+        return self.index == other.index and
+            self.generation == other.generation;
+    }
+};
+
+pub const Size = struct {
+    width: f64,
+    height: f64,
+
+    pub fn eql(self: Size, other: Size) bool {
+        return self.width == other.width and self.height == other.height;
+    }
+};
+
+pub const PixelSize = struct {
+    width: u32,
+    height: u32,
+
+    pub fn eql(self: PixelSize, other: PixelSize) bool {
+        return self.width == other.width and self.height == other.height;
+    }
+};
+
+pub const Metrics = struct {
+    logical_size: Size,
+    pixel_size: PixelSize,
+    scale: f64,
+
+    pub fn compute(logical_size: Size, scale: f64) Metrics {
+        const safe_scale = if (scale > 0.0) scale else 1.0;
+        const clamped_logical: Size = .{
+            .width = @max(logical_size.width, 1.0),
+            .height = @max(logical_size.height, 1.0),
+        };
+
+        return .{
+            .logical_size = clamped_logical,
+            .pixel_size = computePixelSize(clamped_logical, safe_scale),
+            .scale = safe_scale,
+        };
+    }
+
+    pub fn computeFractional120(
+        logical_width: u32,
+        logical_height: u32,
+        scale_120: u32,
+    ) Metrics {
+        const width = @max(logical_width, 1);
+        const height = @max(logical_height, 1);
+        const numerator = @max(scale_120, 1);
+
+        // Wayland fractional-scale-v1 specifies rounding halfway away from zero.
+        const pixel_width: u32 = @intCast(
+            (@as(u64, width) * numerator + 60) / 120,
+        );
+        const pixel_height: u32 = @intCast(
+            (@as(u64, height) * numerator + 60) / 120,
+        );
+
+        return .{
+            .logical_size = .{
+                .width = @floatFromInt(width),
+                .height = @floatFromInt(height),
+            },
+            .pixel_size = .{
+                .width = @max(pixel_width, 1),
+                .height = @max(pixel_height, 1),
+            },
+            .scale = @as(f64, @floatFromInt(numerator)) / 120.0,
+        };
+    }
+
+    pub fn eql(self: Metrics, other: Metrics) bool {
+        return self.logical_size.eql(other.logical_size) and
+            self.pixel_size.eql(other.pixel_size) and
+            self.scale == other.scale;
+    }
+};
+
+pub fn computePixelSize(logical_size: Size, scale: f64) PixelSize {
+    const safe_scale = if (scale > 0.0) scale else 1.0;
+    const raw_width = @round(@max(logical_size.width, 1.0) * safe_scale);
+    const raw_height = @round(@max(logical_size.height, 1.0) * safe_scale);
+
+    return .{
+        .width = @intFromFloat(@max(raw_width, 1.0)),
+        .height = @intFromFloat(@max(raw_height, 1.0)),
+    };
+}
+
+pub const WindowConfig = struct {
+    title: [:0]const u8 = "kumiki",
+    app_id: [:0]const u8 = "kumiki",
+    width: u32 = 800,
+    height: u32 = 600,
+};
+
+pub const WaylandHandle = struct {
+    display: *anyopaque,
+    surface: *anyopaque,
+};
+
+pub const WindowsHandle = struct {
+    hwnd: *anyopaque,
+    instance: *anyopaque,
+};
+
+pub const MacosHandle = struct {
+    metal_layer: *anyopaque,
+};
+
+pub const NativeHandle = union(enum) {
+    macos: MacosHandle,
+    wayland: WaylandHandle,
+    windows: WindowsHandle,
+};
+
+pub const MetricsChanged = struct {
+    window: WindowId,
+    metrics: Metrics,
+};
+
+pub const Event = union(enum) {
+    close_requested: WindowId,
+    frame: WindowId,
+    metrics_changed: MetricsChanged,
+    quit_requested: void,
+    wake: void,
+
+    pub fn windowId(self: Event) ?WindowId {
+        return switch (self) {
+            .close_requested => |id| id,
+            .frame => |id| id,
+            .metrics_changed => |changed| changed.window,
+            .quit_requested, .wake => null,
+        };
+    }
+};
+
+test "fractional 120 pixel calculation rounds halfway away from zero" {
+    const at_150 = Metrics.computeFractional120(101, 50, 180);
+    try std.testing.expectEqual(@as(u32, 152), at_150.pixel_size.width);
+    try std.testing.expectEqual(@as(u32, 75), at_150.pixel_size.height);
+    try std.testing.expectEqual(@as(f64, 1.5), at_150.scale);
+
+    const at_125 = Metrics.computeFractional120(800, 600, 150);
+    try std.testing.expectEqual(@as(u32, 1000), at_125.pixel_size.width);
+    try std.testing.expectEqual(@as(u32, 750), at_125.pixel_size.height);
+    try std.testing.expectEqual(@as(f64, 1.25), at_125.scale);
+}
+
+test "integer scale pixel calculation" {
+    const metrics = Metrics.compute(.{
+        .width = 640.0,
+        .height = 480.0,
+    }, 2.0);
+    try std.testing.expectEqual(@as(u32, 1280), metrics.pixel_size.width);
+    try std.testing.expectEqual(@as(u32, 960), metrics.pixel_size.height);
+    try std.testing.expectEqual(@as(f64, 2.0), metrics.scale);
+}

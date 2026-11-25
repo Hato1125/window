@@ -8,11 +8,14 @@ pub fn build(builder: *std.Build) void {
         .root_source_file = builder.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = target.result.os.tag == .linux,
     });
 
     const unit_tests = builder.addTest(.{
         .root_module = module,
     });
+    // A statically linked musl binary cannot load libwayland-client.
+    if (target.result.os.tag == .linux) unit_tests.linkage = .dynamic;
     const run_unit_tests = builder.addRunArtifact(unit_tests);
 
     const test_step = builder.step("test", "Run unit tests");
