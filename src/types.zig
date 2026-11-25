@@ -22,6 +22,15 @@ pub const WindowId = packed struct(u64) {
     }
 };
 
+pub const Point = struct {
+    x: f64,
+    y: f64,
+
+    pub fn eql(self: Point, other: Point) bool {
+        return self.x == other.x and self.y == other.y;
+    }
+};
+
 pub const Size = struct {
     width: f64,
     height: f64,
@@ -139,10 +148,55 @@ pub const MetricsChanged = struct {
     metrics: Metrics,
 };
 
+pub const PointerButton = enum {
+    back,
+    forward,
+    left,
+    middle,
+    other,
+    right,
+};
+
+pub const ButtonState = enum {
+    pressed,
+    released,
+};
+
+pub const WheelUnit = enum {
+    lines,
+    pixels,
+};
+
+pub const PointerEvent = struct {
+    window: WindowId,
+    position: Point,
+};
+
+pub const PointerButtonEvent = struct {
+    window: WindowId,
+    position: Point,
+    button: PointerButton,
+    state: ButtonState,
+    raw_button: u32 = 0,
+};
+
+pub const PointerWheelEvent = struct {
+    window: WindowId,
+    position: Point,
+    delta_x: f64,
+    delta_y: f64,
+    unit: WheelUnit,
+};
+
 pub const Event = union(enum) {
     close_requested: WindowId,
     frame: WindowId,
     metrics_changed: MetricsChanged,
+    pointer_button: PointerButtonEvent,
+    pointer_entered: PointerEvent,
+    pointer_left: WindowId,
+    pointer_moved: PointerEvent,
+    pointer_wheel: PointerWheelEvent,
     quit_requested: void,
     wake: void,
 
@@ -151,6 +205,11 @@ pub const Event = union(enum) {
             .close_requested => |id| id,
             .frame => |id| id,
             .metrics_changed => |changed| changed.window,
+            .pointer_button => |ev| ev.window,
+            .pointer_entered => |ev| ev.window,
+            .pointer_left => |id| id,
+            .pointer_moved => |ev| ev.window,
+            .pointer_wheel => |ev| ev.window,
             .quit_requested, .wake => null,
         };
     }

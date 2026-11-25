@@ -10,10 +10,14 @@ const WlProxy = protocol.WlProxy;
 const slot_map = @import("../slot_map.zig");
 const SlotMap = slot_map.SlotMap;
 const types = @import("../types.zig");
+const ButtonState = types.ButtonState;
 const Error = types.Error;
 const Event = types.Event;
 const Metrics = types.Metrics;
 const NativeHandle = types.NativeHandle;
+const Point = types.Point;
+const PointerButton = types.PointerButton;
+const WheelUnit = types.WheelUnit;
 const WindowConfig = types.WindowConfig;
 const WindowId = types.WindowId;
 const waker_mod = @import("../waker.zig");
@@ -179,6 +183,24 @@ const WindowEntry = struct {
     }
 };
 
+const PendingWheel = struct {
+    has_pixel: bool = false,
+    pixel_dx: f64 = 0.0,
+    pixel_dy: f64 = 0.0,
+    has_v120: bool = false,
+    v120_dx: i32 = 0,
+    v120_dy: i32 = 0,
+    source: ?u32 = null,
+
+    fn reset(self: *PendingWheel) void {
+        self.* = .{};
+    }
+
+    fn hasData(self: *const PendingWheel) bool {
+        return self.has_pixel or self.has_v120;
+    }
+};
+
 const State = struct {
     allocator: std.mem.Allocator,
     client: Client,
@@ -191,6 +213,19 @@ const State = struct {
     fractional_manager: ?*WlProxy = null,
     viewporter: ?*WlProxy = null,
     decoration_manager: ?*WlProxy = null,
+    seat: ?*WlProxy = null,
+    seat_global_name: u32 = 0,
+    pointer: ?*WlProxy = null,
+
+    pointer_window: ?WindowId = null,
+    pointer_surface: ?*WlProxy = null,
+    pointer_position: Point = .{
+        .x = 0.0,
+        .y = 0.0,
+    },
+    pointer_enter_serial: u32 = 0,
+    pointer_button_serial: u32 = 0,
+    pending_wheel: PendingWheel = .{},
 
     outputs: std.ArrayList(*OutputEntry) = .empty,
     windows: SlotMap(*WindowEntry) = .{},
@@ -202,6 +237,46 @@ const State = struct {
         self.pending_events.append(self.allocator, event) catch {
             self.allocation_failed = true;
         };
+    }
+
+    fn findWindowBySurface(self: *const State, surface: *WlProxy) ?WindowId {
+        for (self.windows.slots.items) |slot| {
+            if (slot.value) |entry|
+                if (entry.surface == surface) return entry.id;
+        }
+
+        return null;
+    }
+
+    fn flushPendingWheel(self: *State) void {
+        if (!self.pending_wheel.hasData()) return;
+        defer self.pending_wheel.reset();
+
+        const win_id = self.pointer_window orelse return;
+        const use_lines = self.pending_wheel.has_v120 and
+            (self.pending_wheel.source == null or
+                self.pending_wheel.source == protocol.pointer_axis_source_wheel or
+                self.pending_wheel.source == protocol.pointer_axis_source_tilt);
+
+        const unit: WheelUnit = if (use_lines) .lines else .pixels;
+        const delta_x: f64 = if (use_lines)
+            @as(f64, @floatFromInt(self.pending_wheel.v120_dx)) / 120.0
+        else
+            self.pending_wheel.pixel_dx;
+        const delta_y: f64 = if (use_lines)
+            @as(f64, @floatFromInt(self.pending_wheel.v120_dy)) / 120.0
+        else
+            self.pending_wheel.pixel_dy;
+
+        self.enqueueEvent(.{
+            .pointer_wheel = .{
+                .window = win_id,
+                .position = self.pointer_position,
+                .delta_x = delta_x,
+                .delta_y = delta_y,
+                .unit = unit,
+            },
+        });
     }
 };
 
@@ -291,9 +366,10 @@ pub const Backend = struct {
             }
         }
         state.windows.deinit(allocator);
-        state.pending_events.deinit(allocator);
 
+        // Releasing the pointer can still enqueue pointer_left.
         cleanupGlobals(state);
+        state.pending_events.deinit(allocator);
         _ = state.client.displayFlush(state.display);
         state.client.displayDisconnect(state.display);
         state.client.unload(allocator);
@@ -472,6 +548,14 @@ pub const Backend = struct {
         const entry = (try state.windows.remove(state.allocator, id)) orelse
             return error.InvalidWindow;
 
+        if (state.pointer_window) |focused| {
+            if (focused.eql(id)) {
+                state.pointer_window = null;
+                state.pointer_surface = null;
+                state.pending_wheel.reset();
+            }
+        }
+
         entry.destroyResources(state.allocator);
         state.allocator.destroy(entry);
         _ = state.client.displayFlush(state.display);
@@ -646,8 +730,39 @@ pub const Backend = struct {
     }
 };
 
+fn releasePointer(state: *State) void {
+    const pointer = state.pointer orelse return;
+    state.pointer = null;
+
+    if (state.client.proxyGetVersion(pointer) >= 3)
+        state.client.marshalDestroy(pointer, protocol.wl_pointer_release)
+    else
+        state.client.proxyDestroy(pointer);
+
+    state.pending_wheel.reset();
+    if (state.pointer_window) |win_id| {
+        state.pointer_window = null;
+        state.pointer_surface = null;
+        state.enqueueEvent(.{ .pointer_left = win_id });
+    }
+}
+
+fn releaseSeat(state: *State) void {
+    releasePointer(state);
+    const seat = state.seat orelse return;
+    state.seat = null;
+    state.seat_global_name = 0;
+
+    if (state.client.proxyGetVersion(seat) >= 5)
+        state.client.marshalDestroy(seat, protocol.wl_seat_release)
+    else
+        state.client.proxyDestroy(seat);
+}
+
 fn cleanupGlobals(state: *State) void {
     const client = &state.client;
+
+    releaseSeat(state);
 
     for (state.outputs.items) |output| {
         if (client.proxyGetVersion(output.proxy) >= 3)
@@ -760,10 +875,27 @@ fn bindGlobal(
         };
         try state.outputs.append(state.allocator, output);
         try client.addDispatcher(proxy, onOutputEvent, output);
+    } else if (std.mem.eql(u8, iface_name, "wl_seat") and state.seat == null) {
+        const seat = try client.bindRegistry(
+            state.registry,
+            name,
+            tables.core.wl_seat,
+            @min(version, 8),
+        );
+        errdefer client.proxyDestroy(seat);
+
+        try client.addDispatcher(seat, onSeatEvent, state);
+        state.seat = seat;
+        state.seat_global_name = name;
     }
 }
 
 fn removeGlobal(state: *State, name: u32) void {
+    if (state.seat != null and state.seat_global_name == name) {
+        releaseSeat(state);
+        return;
+    }
+
     var index: usize = 0;
     while (index < state.outputs.items.len) {
         const output = state.outputs.items[index];
@@ -969,6 +1101,182 @@ fn onFrameCallbackEvent(
     if (entry.frame_callback == callback) {
         entry.state.client.proxyDestroy(callback);
         entry.frame_callback = null;
+    }
+
+    return 0;
+}
+
+fn onSeatEvent(
+    impl: ?*const anyopaque,
+    target: ?*anyopaque,
+    opcode: u32,
+    _: *const WlMessage,
+    args: [*]const WlArgument,
+) callconv(.c) c_int {
+    if (opcode != protocol.wl_seat_event_capabilities) return 0;
+
+    const mutable_raw = @constCast(impl orelse return 0);
+    const state: *State = @ptrCast(@alignCast(mutable_raw));
+    const seat: *WlProxy = @ptrCast(target orelse return 0);
+    const caps = args[0].uint;
+
+    if ((caps & protocol.seat_capability_pointer) != 0) {
+        if (state.pointer == null) {
+            var ptr_args: [1]WlArgument = .{.{ .new_id = 0 }};
+            const pointer = state.client.marshalConstructor(
+                seat,
+                protocol.wl_seat_get_pointer,
+                state.client.tables.core.wl_pointer,
+                &ptr_args,
+            ) catch {
+                state.allocation_failed = true;
+                return 0;
+            };
+            state.client.addDispatcher(
+                pointer,
+                onPointerEvent,
+                state,
+            ) catch {
+                state.client.proxyDestroy(pointer);
+                state.allocation_failed = true;
+                return 0;
+            };
+            state.pointer = pointer;
+        }
+    } else {
+        releasePointer(state);
+    }
+
+    return 0;
+}
+
+fn mapPointerButton(raw_button: u32) PointerButton {
+    return switch (raw_button) {
+        protocol.evdev_btn_left => .left,
+        protocol.evdev_btn_right => .right,
+        protocol.evdev_btn_middle => .middle,
+        protocol.evdev_btn_side => .back,
+        protocol.evdev_btn_extra => .forward,
+        else => .other,
+    };
+}
+
+fn onPointerEvent(
+    impl: ?*const anyopaque,
+    target: ?*anyopaque,
+    opcode: u32,
+    _: *const WlMessage,
+    args: [*]const WlArgument,
+) callconv(.c) c_int {
+    const mutable_raw = @constCast(impl orelse return 0);
+    const state: *State = @ptrCast(@alignCast(mutable_raw));
+    const pointer: *WlProxy = @ptrCast(target orelse return 0);
+    const version = state.client.proxyGetVersion(pointer);
+
+    if (opcode == protocol.wl_pointer_event_enter) {
+        const surface_obj = args[1].object orelse return 0;
+        const surface: *WlProxy = @ptrCast(surface_obj);
+        const win_id = state.findWindowBySurface(surface) orelse return 0;
+
+        state.pointer_enter_serial = args[0].uint;
+        state.pointer_surface = surface;
+        state.pointer_window = win_id;
+        state.pointer_position = .{
+            .x = protocol.wlFixedToF64(args[2].fixed),
+            .y = protocol.wlFixedToF64(args[3].fixed),
+        };
+        state.pending_wheel.reset();
+        state.enqueueEvent(.{
+            .pointer_entered = .{
+                .window = win_id,
+                .position = state.pointer_position,
+            },
+        });
+    } else if (opcode == protocol.wl_pointer_event_leave) {
+        state.flushPendingWheel();
+        const surface_obj = args[1].object;
+        const leaving_win = if (surface_obj) |obj|
+            state.findWindowBySurface(@ptrCast(obj))
+        else
+            state.pointer_window;
+
+        if (state.pointer_window) |current| {
+            if (leaving_win == null or current.eql(leaving_win.?)) {
+                state.pointer_window = null;
+                state.pointer_surface = null;
+                state.enqueueEvent(.{ .pointer_left = current });
+            }
+        }
+    } else if (opcode == protocol.wl_pointer_event_motion) {
+        const win_id = state.pointer_window orelse return 0;
+        state.pointer_position = .{
+            .x = protocol.wlFixedToF64(args[1].fixed),
+            .y = protocol.wlFixedToF64(args[2].fixed),
+        };
+        state.enqueueEvent(.{
+            .pointer_moved = .{
+                .window = win_id,
+                .position = state.pointer_position,
+            },
+        });
+    } else if (opcode == protocol.wl_pointer_event_button) {
+        const win_id = state.pointer_window orelse return 0;
+        const raw_button = args[2].uint;
+        const raw_state = args[3].uint;
+        const button_state: ButtonState =
+            if (raw_state == protocol.pointer_button_pressed)
+                .pressed
+            else
+                .released;
+
+        state.pointer_button_serial = args[0].uint;
+        state.enqueueEvent(.{
+            .pointer_button = .{
+                .window = win_id,
+                .position = state.pointer_position,
+                .button = mapPointerButton(raw_button),
+                .state = button_state,
+                .raw_button = raw_button,
+            },
+        });
+    } else if (opcode == protocol.wl_pointer_event_axis) {
+        if (state.pointer_window == null) return 0;
+        const axis = args[1].uint;
+        const delta = protocol.wlFixedToF64(args[2].fixed);
+        if (axis == protocol.pointer_axis_vertical) {
+            state.pending_wheel.pixel_dy += delta;
+            state.pending_wheel.has_pixel = true;
+        } else if (axis == protocol.pointer_axis_horizontal) {
+            state.pending_wheel.pixel_dx += delta;
+            state.pending_wheel.has_pixel = true;
+        }
+        if (version < 5) state.flushPendingWheel();
+    } else if (opcode == protocol.wl_pointer_event_axis_source) {
+        state.pending_wheel.source = args[0].uint;
+    } else if (opcode == protocol.wl_pointer_event_axis_disc) {
+        if (state.pointer_window == null) return 0;
+        const axis = args[0].uint;
+        const discrete = args[1].int;
+        if (axis == protocol.pointer_axis_vertical) {
+            state.pending_wheel.v120_dy += discrete * 120;
+            state.pending_wheel.has_v120 = true;
+        } else if (axis == protocol.pointer_axis_horizontal) {
+            state.pending_wheel.v120_dx += discrete * 120;
+            state.pending_wheel.has_v120 = true;
+        }
+    } else if (opcode == protocol.wl_pointer_event_axis_v120) {
+        if (state.pointer_window == null) return 0;
+        const axis = args[0].uint;
+        const value120 = args[1].int;
+        if (axis == protocol.pointer_axis_vertical) {
+            state.pending_wheel.v120_dy += value120;
+            state.pending_wheel.has_v120 = true;
+        } else if (axis == protocol.pointer_axis_horizontal) {
+            state.pending_wheel.v120_dx += value120;
+            state.pending_wheel.has_v120 = true;
+        }
+    } else if (opcode == protocol.wl_pointer_event_frame) {
+        state.flushPendingWheel();
     }
 
     return 0;

@@ -67,6 +67,45 @@ pub const surface_event_preferred_scale: u32 = 2;
 pub const wl_output_release: u32 = 0;
 pub const wl_output_event_scale: u32 = 3;
 
+pub const wl_seat_get_pointer: u32 = 0;
+pub const wl_seat_release: u32 = 3;
+pub const wl_seat_event_capabilities: u32 = 0;
+pub const seat_capability_pointer: u32 = 1;
+
+pub const wl_pointer_set_cursor: u32 = 0;
+pub const wl_pointer_release: u32 = 1;
+pub const wl_pointer_event_enter: u32 = 0;
+pub const wl_pointer_event_leave: u32 = 1;
+pub const wl_pointer_event_motion: u32 = 2;
+pub const wl_pointer_event_button: u32 = 3;
+pub const wl_pointer_event_axis: u32 = 4;
+pub const wl_pointer_event_frame: u32 = 5;
+pub const wl_pointer_event_axis_source: u32 = 6;
+pub const wl_pointer_event_axis_stop: u32 = 7;
+pub const wl_pointer_event_axis_disc: u32 = 8;
+pub const wl_pointer_event_axis_v120: u32 = 9;
+
+pub const pointer_button_released: u32 = 0;
+pub const pointer_button_pressed: u32 = 1;
+
+pub const pointer_axis_vertical: u32 = 0;
+pub const pointer_axis_horizontal: u32 = 1;
+
+pub const pointer_axis_source_wheel: u32 = 0;
+pub const pointer_axis_source_finger: u32 = 1;
+pub const pointer_axis_source_cont: u32 = 2;
+pub const pointer_axis_source_tilt: u32 = 3;
+
+pub const evdev_btn_left: u32 = 0x110;
+pub const evdev_btn_right: u32 = 0x111;
+pub const evdev_btn_middle: u32 = 0x112;
+pub const evdev_btn_side: u32 = 0x113;
+pub const evdev_btn_extra: u32 = 0x114;
+
+pub fn wlFixedToF64(fixed: i32) f64 {
+    return @as(f64, @floatFromInt(fixed)) / 256.0;
+}
+
 pub const xdg_wm_base_destroy: u32 = 0;
 pub const xdg_wm_base_get_xdg_surface: u32 = 2;
 pub const xdg_wm_base_pong: u32 = 3;
@@ -110,6 +149,7 @@ pub const CoreInterfaces = struct {
     wl_callback: *const WlInterface,
     wl_compositor: *const WlInterface,
     wl_output: *const WlInterface,
+    wl_pointer: *const WlInterface,
     wl_registry: *const WlInterface,
     wl_seat: *const WlInterface,
     wl_surface: *const WlInterface,
@@ -470,6 +510,11 @@ pub const Client = struct {
                 *const WlInterface,
                 handle,
                 "wl_output_interface",
+            ),
+            .wl_pointer = try loadSymbol(
+                *const WlInterface,
+                handle,
+                "wl_pointer_interface",
             ),
             .wl_registry = try loadSymbol(
                 *const WlInterface,

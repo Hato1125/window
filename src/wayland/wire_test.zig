@@ -3,9 +3,15 @@ const std = @import("std");
 
 const root = @import("../root.zig");
 const App = root.App;
+const ButtonState = root.ButtonState;
 const Event = root.Event;
 const Metrics = root.Metrics;
+const Point = root.Point;
+const PointerButton = root.PointerButton;
+const PointerButtonEvent = root.PointerButtonEvent;
+const PointerWheelEvent = root.PointerWheelEvent;
 const Waker = root.Waker;
+const WheelUnit = root.WheelUnit;
 const WindowId = root.WindowId;
 
 const TestHandler = struct {
@@ -26,6 +32,44 @@ const TestHandler = struct {
     frame_count: usize = 0,
     wake_count: usize = 0,
     close_count: usize = 0,
+    enter_count: usize = 0,
+    enter_pos: Point = .{
+        .x = 0.0,
+        .y = 0.0,
+    },
+    move_count: usize = 0,
+    last_move_pos: Point = .{
+        .x = 0.0,
+        .y = 0.0,
+    },
+    button_events: [4]PointerButtonEvent = @splat(.{
+        .window = .{
+            .index = 0,
+            .generation = 0,
+        },
+        .position = .{
+            .x = 0.0,
+            .y = 0.0,
+        },
+        .button = .other,
+        .state = .released,
+    }),
+    button_count: usize = 0,
+    wheel_events: [4]PointerWheelEvent = @splat(.{
+        .window = .{
+            .index = 0,
+            .generation = 0,
+        },
+        .position = .{
+            .x = 0.0,
+            .y = 0.0,
+        },
+        .delta_x = 0.0,
+        .delta_y = 0.0,
+        .unit = .pixels,
+    }),
+    wheel_count: usize = 0,
+    leave_count: usize = 0,
     spawned_waker: bool = false,
 
     pub fn onEvent(self: *TestHandler, app: *App, event: Event) void {
@@ -56,6 +100,34 @@ const TestHandler = struct {
                     self.metrics_count += 1;
                 }
             },
+            .pointer_button => |ev| {
+                if (!ev.window.eql(self.window_id)) return;
+                if (self.button_count < self.button_events.len) {
+                    self.button_events[self.button_count] = ev;
+                    self.button_count += 1;
+                }
+            },
+            .pointer_entered => |ev| {
+                if (!ev.window.eql(self.window_id)) return;
+                self.enter_count += 1;
+                self.enter_pos = ev.position;
+            },
+            .pointer_left => |win_id| {
+                if (!win_id.eql(self.window_id)) return;
+                self.leave_count += 1;
+            },
+            .pointer_moved => |ev| {
+                if (!ev.window.eql(self.window_id)) return;
+                self.move_count += 1;
+                self.last_move_pos = ev.position;
+            },
+            .pointer_wheel => |ev| {
+                if (!ev.window.eql(self.window_id)) return;
+                if (self.wheel_count < self.wheel_events.len) {
+                    self.wheel_events[self.wheel_count] = ev;
+                    self.wheel_count += 1;
+                }
+            },
             .quit_requested => {},
             .wake => {
                 self.wake_count += 1;
@@ -67,8 +139,12 @@ const TestHandler = struct {
 const TrackedIds = struct {
     registry_id: u32 = 0,
     sync_id: u32 = 0,
+    compositor_id: u32 = 0,
+    surface_id: u32 = 0,
     wm_base_id: u32 = 0,
     fractional_mgr_id: u32 = 0,
+    seat_id: u32 = 0,
+    pointer_id: u32 = 0,
     xdg_surface_id: u32 = 0,
     xdg_toplevel_id: u32 = 0,
     fractional_scale_id: u32 = 0,
@@ -96,8 +172,14 @@ fn parseClientStream(bytes: []const u8, tracked: *TrackedIds) void {
                 payload[payload.len - 4 ..][0..4],
                 .little,
             );
+            if (global_name == 1) tracked.compositor_id = bound_id;
             if (global_name == 2) tracked.wm_base_id = bound_id;
             if (global_name == 3) tracked.fractional_mgr_id = bound_id;
+            if (global_name == 5) tracked.seat_id = bound_id;
+        } else if (sender == tracked.compositor_id and opcode == 0 and payload.len >= 4) {
+            tracked.surface_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.seat_id and opcode == 0 and payload.len >= 4) {
+            tracked.pointer_id = std.mem.readInt(u32, payload[0..4], .little);
         } else if (sender == tracked.wm_base_id and opcode == 2 and payload.len >= 4) {
             tracked.xdg_surface_id = std.mem.readInt(
                 u32,
@@ -252,6 +334,27 @@ fn sendEmptyEvent(fd: i32, object_id: u32, opcode: u16) void {
     writeAll(fd, std.mem.asBytes(&words));
 }
 
+fn sendWordsEvent(
+    fd: i32,
+    object_id: u32,
+    opcode: u16,
+    args: []const u32,
+) void {
+    var words: [8]u32 = @splat(0);
+    const total_bytes: u16 = @intCast(8 + args.len * 4);
+    const header_val: u32 = (@as(u32, total_bytes) << 16) | opcode;
+    words[0] = std.mem.nativeToLittle(u32, object_id);
+    words[1] = std.mem.nativeToLittle(u32, header_val);
+    for (args, 0..) |arg, idx|
+        words[2 + idx] = std.mem.nativeToLittle(u32, arg);
+    writeAll(fd, std.mem.sliceAsBytes(words[0 .. 2 + args.len]));
+}
+
+fn f64ToWlFixed(value: f64) u32 {
+    const fixed: i32 = @intFromFloat(@round(value * 256.0));
+    return @bitCast(fixed);
+}
+
 fn mockCompositorThread(server_fd: i32) void {
     defer _ = std.os.linux.close(server_fd);
     var tracked: TrackedIds = .{};
@@ -269,11 +372,20 @@ fn mockCompositorThread(server_fd: i32) void {
         1,
     ) catch return;
     sendGlobal(server_fd, tracked.registry_id, 4, "wp_viewporter", 1) catch return;
+    sendGlobal(server_fd, tracked.registry_id, 5, "wl_seat", 8) catch return;
 
     sendSimpleU32Event(server_fd, tracked.sync_id, 0, 0);
     sendSimpleU32Event(server_fd, 1, 1, tracked.sync_id);
 
-    while (tracked.xdg_toplevel_id == 0 or tracked.fractional_scale_id == 0)
+    while (tracked.seat_id == 0)
+        if (!readAndParse(server_fd, &tracked)) return;
+
+    // Advertise pointer capability on wl_seat.
+    sendSimpleU32Event(server_fd, tracked.seat_id, 0, 1);
+
+    while (tracked.xdg_toplevel_id == 0 or
+        tracked.fractional_scale_id == 0 or
+        tracked.pointer_id == 0)
         if (!readAndParse(server_fd, &tracked)) return;
 
     sendSimpleU32Event(server_fd, tracked.fractional_scale_id, 0, 180);
@@ -282,6 +394,58 @@ fn mockCompositorThread(server_fd: i32) void {
 
     while (!tracked.acked_configure)
         if (!readAndParse(server_fd, &tracked)) return;
+
+    // Pointer enter -> fractional motion -> left press/release -> wheel -> leave.
+    sendWordsEvent(server_fd, tracked.pointer_id, 0, &.{
+        10,
+        tracked.surface_id,
+        f64ToWlFixed(12.5),
+        f64ToWlFixed(34.25),
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    sendWordsEvent(server_fd, tracked.pointer_id, 2, &.{
+        1,
+        f64ToWlFixed(100.75),
+        f64ToWlFixed(200.5),
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    sendWordsEvent(server_fd, tracked.pointer_id, 3, &.{ 11, 2, 0x110, 1 });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    sendWordsEvent(server_fd, tracked.pointer_id, 3, &.{ 12, 3, 0x110, 0 });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    // Discrete wheel notch (120 = 1.0 line down).
+    sendSimpleU32Event(server_fd, tracked.pointer_id, 6, 0);
+    sendWordsEvent(server_fd, tracked.pointer_id, 9, &.{ 0, 120 });
+    sendWordsEvent(server_fd, tracked.pointer_id, 4, &.{
+        4,
+        0,
+        f64ToWlFixed(15.0),
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    // Touchpad 2D pixel scroll coalesced in one frame.
+    sendSimpleU32Event(server_fd, tracked.pointer_id, 6, 1);
+    sendWordsEvent(server_fd, tracked.pointer_id, 4, &.{
+        5,
+        0,
+        f64ToWlFixed(-8.5),
+    });
+    sendWordsEvent(server_fd, tracked.pointer_id, 4, &.{
+        5,
+        1,
+        f64ToWlFixed(3.25),
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    sendWordsEvent(server_fd, tracked.pointer_id, 1, &.{
+        13,
+        tracked.surface_id,
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
 
     sendSimpleU32Event(server_fd, tracked.fractional_scale_id, 0, 240);
     sendToplevelConfigure(server_fd, tracked.xdg_toplevel_id, 1000, 700);
@@ -356,6 +520,43 @@ test "wayland lifecycle over socketpair" {
     try std.testing.expectEqual(@as(u32, 1400), last.pixel_size.height);
     try std.testing.expectEqual(@as(f64, 2.0), last.scale);
 
+    try std.testing.expectEqual(@as(usize, 1), handler.enter_count);
+    try std.testing.expectEqual(@as(f64, 12.5), handler.enter_pos.x);
+    try std.testing.expectEqual(@as(f64, 34.25), handler.enter_pos.y);
+
+    try std.testing.expectEqual(@as(usize, 1), handler.move_count);
+    try std.testing.expectEqual(@as(f64, 100.75), handler.last_move_pos.x);
+    try std.testing.expectEqual(@as(f64, 200.5), handler.last_move_pos.y);
+
+    try std.testing.expectEqual(@as(usize, 2), handler.button_count);
+    try std.testing.expectEqual(
+        PointerButton.left,
+        handler.button_events[0].button,
+    );
+    try std.testing.expectEqual(
+        ButtonState.pressed,
+        handler.button_events[0].state,
+    );
+    try std.testing.expectEqual(
+        ButtonState.released,
+        handler.button_events[1].state,
+    );
+
+    try std.testing.expectEqual(@as(usize, 2), handler.wheel_count);
+    try std.testing.expectEqual(WheelUnit.lines, handler.wheel_events[0].unit);
+    try std.testing.expectEqual(@as(f64, 0.0), handler.wheel_events[0].delta_x);
+    try std.testing.expectEqual(@as(f64, 1.0), handler.wheel_events[0].delta_y);
+    try std.testing.expectEqual(WheelUnit.pixels, handler.wheel_events[1].unit);
+    try std.testing.expectEqual(
+        @as(f64, 3.25),
+        handler.wheel_events[1].delta_x,
+    );
+    try std.testing.expectEqual(
+        @as(f64, -8.5),
+        handler.wheel_events[1].delta_y,
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), handler.leave_count);
     try std.testing.expectEqual(@as(usize, 1), handler.frame_count);
     try std.testing.expectEqual(@as(usize, 1), handler.close_count);
     try std.testing.expectError(error.InvalidWindow, app.metrics(win_id));
