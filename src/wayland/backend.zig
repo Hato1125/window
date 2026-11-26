@@ -274,11 +274,13 @@ const RepeatState = struct {
 };
 
 fn monotonicNowNs() i128 {
-    var ts: std.os.linux.timespec = .{
+    // libc's clock reads the vDSO; Zig's own falls back to a syscall when
+    // libc is linked.
+    var ts: std.c.timespec = .{
         .sec = 0,
         .nsec = 0,
     };
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
 
     return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
