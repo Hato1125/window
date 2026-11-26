@@ -13,6 +13,7 @@ pub const KeyEvent = types.KeyEvent;
 pub const KeyState = types.KeyState;
 pub const LogicalKey = types.LogicalKey;
 pub const MacosHandle = types.MacosHandle;
+pub const MaximizedChanged = types.MaximizedChanged;
 pub const Metrics = types.Metrics;
 pub const MetricsChanged = types.MetricsChanged;
 pub const Modifiers = types.Modifiers;
@@ -27,6 +28,7 @@ pub const PointerEvent = types.PointerEvent;
 pub const PointerWheelEvent = types.PointerWheelEvent;
 pub const PreeditCursor = types.PreeditCursor;
 pub const Rect = types.Rect;
+pub const ResizeEdge = types.ResizeEdge;
 pub const Size = types.Size;
 pub const TextCommitEvent = types.TextCommitEvent;
 pub const TextInputConfig = types.TextInputConfig;
@@ -153,6 +155,52 @@ pub const App = struct {
         return switch (self.impl) {
             .unsupported => error.UnsupportedPlatform,
             .wayland => |*backend| backend.setCursorRect(id, rect),
+        };
+    }
+
+    pub fn startMove(self: *App, id: WindowId) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.startMove(id),
+        };
+    }
+
+    pub fn startResize(
+        self: *App,
+        id: WindowId,
+        edge: ResizeEdge,
+    ) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.startResize(id, edge),
+        };
+    }
+
+    pub fn maximize(self: *App, id: WindowId) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.maximize(id),
+        };
+    }
+
+    pub fn unmaximize(self: *App, id: WindowId) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.unmaximize(id),
+        };
+    }
+
+    pub fn isMaximized(self: *const App, id: WindowId) Error!bool {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.isMaximized(id),
+        };
+    }
+
+    pub fn minimize(self: *App, id: WindowId) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.minimize(id),
         };
     }
 

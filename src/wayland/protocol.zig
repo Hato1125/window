@@ -136,8 +136,24 @@ pub const xdg_surface_event_configure: u32 = 0;
 pub const xdg_toplevel_destroy: u32 = 0;
 pub const xdg_toplevel_set_title: u32 = 2;
 pub const xdg_toplevel_set_app_id: u32 = 3;
+pub const xdg_toplevel_move: u32 = 5;
+pub const xdg_toplevel_resize: u32 = 6;
+pub const xdg_toplevel_set_maximized: u32 = 9;
+pub const xdg_toplevel_unset_maximized: u32 = 10;
+pub const xdg_toplevel_set_minimized: u32 = 13;
 pub const xdg_toplevel_event_configure: u32 = 0;
 pub const xdg_toplevel_event_close: u32 = 1;
+
+pub const xdg_toplevel_state_maximized: u32 = 1;
+
+pub const xdg_resize_edge_top: u32 = 1;
+pub const xdg_resize_edge_bottom: u32 = 2;
+pub const xdg_resize_edge_left: u32 = 4;
+pub const xdg_resize_edge_top_left: u32 = 5;
+pub const xdg_resize_edge_bottom_left: u32 = 6;
+pub const xdg_resize_edge_right: u32 = 8;
+pub const xdg_resize_edge_top_right: u32 = 9;
+pub const xdg_resize_edge_bottom_right: u32 = 10;
 
 pub const fractional_manager_destroy: u32 = 0;
 pub const fractional_manager_get_scale: u32 = 1;

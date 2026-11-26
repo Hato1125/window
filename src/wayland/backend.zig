@@ -25,6 +25,7 @@ const Point = types.Point;
 const PointerButton = types.PointerButton;
 const PreeditCursor = types.PreeditCursor;
 const Rect = types.Rect;
+const ResizeEdge = types.ResizeEdge;
 const TextInputConfig = types.TextInputConfig;
 const WheelUnit = types.WheelUnit;
 const WindowConfig = types.WindowConfig;
@@ -57,6 +58,8 @@ const WindowEntry = struct {
     logical_height: u32,
     pending_width: u32 = 0,
     pending_height: u32 = 0,
+    pending_maximized: bool = false,
+    maximized: bool = false,
     scale_120: ?u32 = null,
     preferred_int_scale: ?u32 = null,
     metrics: Metrics,
@@ -307,13 +310,12 @@ const State = struct {
     xkb: ?Xkb = null,
 
     pointer_window: ?WindowId = null,
-    pointer_surface: ?*WlProxy = null,
     pointer_position: Point = .{
         .x = 0.0,
         .y = 0.0,
     },
-    pointer_enter_serial: u32 = 0,
-    pointer_button_serial: u32 = 0,
+    last_input_serial: ?u32 = null,
+    last_input_window: ?WindowId = null,
     pending_wheel: PendingWheel = .{},
 
     keyboard_window: ?WindowId = null,
@@ -750,7 +752,6 @@ pub const Backend = struct {
         if (state.pointer_window) |focused| {
             if (focused.eql(id)) {
                 state.pointer_window = null;
-                state.pointer_surface = null;
                 state.pending_wheel.reset();
             }
         }
@@ -758,6 +759,12 @@ pub const Backend = struct {
             if (focused.eql(id)) {
                 state.keyboard_window = null;
                 state.active_repeat = null;
+            }
+        }
+        if (state.last_input_window) |src| {
+            if (src.eql(id)) {
+                state.last_input_window = null;
+                state.last_input_serial = null;
             }
         }
         if (state.text_input_window) |focused| {
@@ -868,6 +875,103 @@ pub const Backend = struct {
                 _ = state.client.displayFlush(state.display);
             }
         }
+    }
+
+    pub fn startMove(self: *Backend, id: WindowId) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+        const seat = state.seat orelse return error.MissingGlobal;
+        const serial = state.last_input_serial orelse
+            return error.MissingInputSerial;
+        const src = state.last_input_window orelse
+            return error.MissingInputSerial;
+        if (!src.eql(id)) return error.MissingInputSerial;
+
+        var args: [2]WlArgument = .{
+            .{ .object = @ptrCast(seat) },
+            .{ .uint = serial },
+        };
+        state.client.marshal(
+            entry_ptr.*.xdg_toplevel,
+            protocol.xdg_toplevel_move,
+            &args,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn startResize(
+        self: *Backend,
+        id: WindowId,
+        edge: ResizeEdge,
+    ) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+        const seat = state.seat orelse return error.MissingGlobal;
+        const serial = state.last_input_serial orelse
+            return error.MissingInputSerial;
+        const src = state.last_input_window orelse
+            return error.MissingInputSerial;
+        if (!src.eql(id)) return error.MissingInputSerial;
+
+        var args: [3]WlArgument = .{
+            .{ .object = @ptrCast(seat) },
+            .{ .uint = serial },
+            .{ .uint = encodeResizeEdge(edge) },
+        };
+        state.client.marshal(
+            entry_ptr.*.xdg_toplevel,
+            protocol.xdg_toplevel_resize,
+            &args,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn maximize(self: *Backend, id: WindowId) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+
+        state.client.marshal(
+            entry_ptr.*.xdg_toplevel,
+            protocol.xdg_toplevel_set_maximized,
+            null,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn unmaximize(self: *Backend, id: WindowId) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+
+        state.client.marshal(
+            entry_ptr.*.xdg_toplevel,
+            protocol.xdg_toplevel_unset_maximized,
+            null,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn isMaximized(self: *const Backend, id: WindowId) Error!bool {
+        const entry_ptr = self.state.windows.get(id) orelse
+            return error.InvalidWindow;
+
+        return entry_ptr.*.maximized;
+    }
+
+    pub fn minimize(self: *Backend, id: WindowId) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+
+        state.client.marshal(
+            entry_ptr.*.xdg_toplevel,
+            protocol.xdg_toplevel_set_minimized,
+            null,
+        );
+        _ = state.client.displayFlush(state.display);
     }
 
     pub fn run(self: *Backend, app_ptr: anytype, handler: anytype) Error!void {
@@ -1036,7 +1140,6 @@ fn releasePointer(state: *State) void {
     state.pending_wheel.reset();
     if (state.pointer_window) |win_id| {
         state.pointer_window = null;
-        state.pointer_surface = null;
         state.enqueueEvent(.{ .pointer_left = win_id });
     }
 }
@@ -1106,6 +1209,9 @@ fn releaseSeat(state: *State) void {
     releasePointer(state);
     releaseKeyboard(state);
     releaseTextInput(state);
+    state.last_input_serial = null;
+    state.last_input_window = null;
+
     const seat = state.seat orelse return;
     state.seat = null;
     state.seat_global_name = 0;
@@ -1440,9 +1546,20 @@ fn onXdgSurfaceEvent(
 
     const next = entry.recalculateMetrics();
     const changed = !entry.emitted_initial_metrics or !entry.metrics.eql(next);
+    const maximized_changed = entry.maximized != entry.pending_maximized;
     entry.metrics = next;
+    entry.maximized = entry.pending_maximized;
     entry.configured = true;
     entry.applySurfaceScaleState();
+
+    if (maximized_changed) {
+        entry.state.enqueueEvent(.{
+            .maximized_changed = .{
+                .window = entry.id,
+                .maximized = entry.maximized,
+            },
+        });
+    }
 
     if (changed) {
         entry.emitted_initial_metrics = true;
@@ -1455,6 +1572,38 @@ fn onXdgSurfaceEvent(
     }
 
     return 0;
+}
+
+fn encodeResizeEdge(edge: ResizeEdge) u32 {
+    return switch (edge) {
+        .top => protocol.xdg_resize_edge_top,
+        .bottom => protocol.xdg_resize_edge_bottom,
+        .left => protocol.xdg_resize_edge_left,
+        .top_left => protocol.xdg_resize_edge_top_left,
+        .bottom_left => protocol.xdg_resize_edge_bottom_left,
+        .right => protocol.xdg_resize_edge_right,
+        .top_right => protocol.xdg_resize_edge_top_right,
+        .bottom_right => protocol.xdg_resize_edge_bottom_right,
+    };
+}
+
+fn hasToplevelState(states_opt: ?*const protocol.WlArray, target: u32) bool {
+    const array = states_opt orelse return false;
+    const raw = array.data orelse return false;
+    const byte_ptr: [*]const u8 = @ptrCast(raw);
+    const bytes = byte_ptr[0..array.size];
+
+    var offset: usize = 0;
+    while (offset + 4 <= bytes.len) : (offset += 4) {
+        const state_val = std.mem.readInt(
+            u32,
+            bytes[offset..][0..4],
+            builtin.cpu.arch.endian(),
+        );
+        if (state_val == target) return true;
+    }
+
+    return false;
 }
 
 fn onXdgToplevelEvent(
@@ -1472,11 +1621,38 @@ fn onXdgToplevelEvent(
         const height = args[1].int;
         entry.pending_width = if (width > 0) @intCast(width) else 0;
         entry.pending_height = if (height > 0) @intCast(height) else 0;
+        entry.pending_maximized = hasToplevelState(
+            args[2].array,
+            protocol.xdg_toplevel_state_maximized,
+        );
     } else if (opcode == protocol.xdg_toplevel_event_close) {
         entry.state.enqueueEvent(.{ .close_requested = entry.id });
     }
 
     return 0;
+}
+
+test "encodeResizeEdge and hasToplevelState match xdg-shell values" {
+    try std.testing.expectEqual(@as(u32, 1), encodeResizeEdge(.top));
+    try std.testing.expectEqual(@as(u32, 2), encodeResizeEdge(.bottom));
+    try std.testing.expectEqual(@as(u32, 4), encodeResizeEdge(.left));
+    try std.testing.expectEqual(@as(u32, 5), encodeResizeEdge(.top_left));
+    try std.testing.expectEqual(@as(u32, 6), encodeResizeEdge(.bottom_left));
+    try std.testing.expectEqual(@as(u32, 8), encodeResizeEdge(.right));
+    try std.testing.expectEqual(@as(u32, 9), encodeResizeEdge(.top_right));
+    try std.testing.expectEqual(@as(u32, 10), encodeResizeEdge(.bottom_right));
+
+    try std.testing.expect(!hasToplevelState(null, 1));
+
+    var raw_states: [2]u32 = .{ 4, 1 };
+    const arr: protocol.WlArray = .{
+        .size = @sizeOf(@TypeOf(raw_states)),
+        .alloc = @sizeOf(@TypeOf(raw_states)),
+        .data = @ptrCast(&raw_states),
+    };
+    try std.testing.expect(hasToplevelState(&arr, 1));
+    try std.testing.expect(hasToplevelState(&arr, 4));
+    try std.testing.expect(!hasToplevelState(&arr, 2));
 }
 
 fn onFractionalScaleEvent(
@@ -2107,8 +2283,6 @@ fn onPointerEvent(
         const surface: *WlProxy = @ptrCast(surface_obj);
         const win_id = state.findWindowBySurface(surface) orelse return 0;
 
-        state.pointer_enter_serial = args[0].uint;
-        state.pointer_surface = surface;
         state.pointer_window = win_id;
         state.pointer_position = .{
             .x = protocol.wlFixedToF64(args[2].fixed),
@@ -2133,7 +2307,6 @@ fn onPointerEvent(
         if (state.pointer_window) |current| {
             if (leaving_win == null or current.eql(leaving_win.?)) {
                 state.pointer_window = null;
-                state.pointer_surface = null;
                 state.enqueueEvent(.{ .pointer_left = current });
             }
         }
@@ -2159,7 +2332,11 @@ fn onPointerEvent(
             else
                 .released;
 
-        state.pointer_button_serial = args[0].uint;
+        if (button_state == .pressed) {
+            state.last_input_serial = args[0].uint;
+            state.last_input_window = win_id;
+        }
+
         state.enqueueEvent(.{
             .pointer_button = .{
                 .window = win_id,

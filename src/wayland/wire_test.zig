@@ -100,6 +100,9 @@ const TestHandler = struct {
     commit_count: usize = 0,
     direct_commit_seen: bool = false,
     ime_commit_seen: bool = false,
+    seen_maximized: bool = false,
+    maximized_change_count: usize = 0,
+    maximized_at_close: bool = true,
     spawned_waker: bool = false,
 
     pub fn onEvent(self: *TestHandler, app: *App, event: Event) void {
@@ -107,6 +110,7 @@ const TestHandler = struct {
             .close_requested => |win_id| {
                 if (!win_id.eql(self.window_id)) return;
                 self.close_count += 1;
+                self.maximized_at_close = app.isMaximized(win_id) catch true;
                 app.closeWindow(win_id) catch return;
                 app.quit();
             },
@@ -145,11 +149,25 @@ const TestHandler = struct {
                     self.metrics_count += 1;
                 }
             },
+            .maximized_changed => |changed| {
+                if (!changed.window.eql(self.window_id)) return;
+                self.maximized_change_count += 1;
+                if (!changed.maximized or self.seen_maximized) return;
+
+                self.seen_maximized = true;
+                app.unmaximize(self.window_id) catch return;
+                app.minimize(self.window_id) catch return;
+            },
             .pointer_button => |ev| {
                 if (!ev.window.eql(self.window_id)) return;
                 if (self.button_count < self.button_events.len) {
                     self.button_events[self.button_count] = ev;
                     self.button_count += 1;
+                }
+                if (ev.state == .pressed and self.button_count == 1) {
+                    app.startMove(self.window_id) catch return;
+                    app.startResize(self.window_id, .bottom_right) catch return;
+                    app.maximize(self.window_id) catch return;
                 }
             },
             .pointer_entered => |ev| {
@@ -238,6 +256,14 @@ const TrackedIds = struct {
     text_input_commits: u32 = 0,
     xdg_surface_id: u32 = 0,
     xdg_toplevel_id: u32 = 0,
+    move_seat: u32 = 0,
+    move_serial: u32 = 0,
+    resize_seat: u32 = 0,
+    resize_serial: u32 = 0,
+    resize_edge: u32 = 0,
+    maximize_count: u32 = 0,
+    unmaximize_count: u32 = 0,
+    minimize_count: u32 = 0,
     fractional_scale_id: u32 = 0,
     acked_configure: bool = false,
 };
@@ -322,6 +348,19 @@ fn parseClientStream(bytes: []const u8, tracked: *TrackedIds) void {
             );
         } else if (sender == tracked.xdg_surface_id and opcode == 4) {
             tracked.acked_configure = true;
+        } else if (sender == tracked.xdg_toplevel_id and opcode == 5 and payload.len >= 8) {
+            tracked.move_seat = std.mem.readInt(u32, payload[0..4], .little);
+            tracked.move_serial = std.mem.readInt(u32, payload[4..8], .little);
+        } else if (sender == tracked.xdg_toplevel_id and opcode == 6 and payload.len >= 12) {
+            tracked.resize_seat = std.mem.readInt(u32, payload[0..4], .little);
+            tracked.resize_serial = std.mem.readInt(u32, payload[4..8], .little);
+            tracked.resize_edge = std.mem.readInt(u32, payload[8..12], .little);
+        } else if (sender == tracked.xdg_toplevel_id and opcode == 9) {
+            tracked.maximize_count += 1;
+        } else if (sender == tracked.xdg_toplevel_id and opcode == 10) {
+            tracked.unmaximize_count += 1;
+        } else if (sender == tracked.xdg_toplevel_id and opcode == 13) {
+            tracked.minimize_count += 1;
         } else if (sender == tracked.fractional_mgr_id and opcode == 1 and payload.len >= 4) {
             tracked.fractional_scale_id = std.mem.readInt(
                 u32,
@@ -441,16 +480,20 @@ fn sendToplevelConfigure(
     toplevel_id: u32,
     width: i32,
     height: i32,
+    states: []const u32,
 ) void {
-    const header_val: u32 = (@as(u32, 20) << 16) | 0;
-    const words: [5]u32 = .{
-        std.mem.nativeToLittle(u32, toplevel_id),
-        std.mem.nativeToLittle(u32, header_val),
-        std.mem.nativeToLittle(u32, @bitCast(width)),
-        std.mem.nativeToLittle(u32, @bitCast(height)),
-        0,
-    };
-    writeAll(fd, std.mem.asBytes(&words));
+    var words: [8]u32 = @splat(0);
+    const array_bytes: u32 = @intCast(states.len * 4);
+    const total_bytes: u16 = @intCast(20 + array_bytes);
+    const header_val: u32 = (@as(u32, total_bytes) << 16) | 0;
+    words[0] = std.mem.nativeToLittle(u32, toplevel_id);
+    words[1] = std.mem.nativeToLittle(u32, header_val);
+    words[2] = std.mem.nativeToLittle(u32, @bitCast(width));
+    words[3] = std.mem.nativeToLittle(u32, @bitCast(height));
+    words[4] = std.mem.nativeToLittle(u32, array_bytes);
+    for (states, 0..) |state_val, idx|
+        words[5 + idx] = std.mem.nativeToLittle(u32, state_val);
+    writeAll(fd, std.mem.sliceAsBytes(words[0 .. 5 + states.len]));
 }
 
 fn sendEmptyEvent(fd: i32, object_id: u32, opcode: u16) void {
@@ -494,6 +537,14 @@ const ServerResult = struct {
     ime_rect_h: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
     ime_updated_x: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
     ime_disable_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    move_seat_ok: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    move_serial: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    resize_seat_ok: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    resize_serial: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    resize_edge: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    maximize_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    unmaximize_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    minimize_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
 
 fn sendPreeditEvent(
@@ -587,7 +638,7 @@ fn mockCompositorThread(server_fd: i32, result: *ServerResult) void {
         if (!readAndParse(server_fd, &tracked)) return;
 
     sendSimpleU32Event(server_fd, tracked.fractional_scale_id, 0, 180);
-    sendToplevelConfigure(server_fd, tracked.xdg_toplevel_id, 800, 600);
+    sendToplevelConfigure(server_fd, tracked.xdg_toplevel_id, 800, 600, &.{});
     sendSimpleU32Event(server_fd, tracked.xdg_surface_id, 0, 100);
 
     while (!tracked.acked_configure)
@@ -650,6 +701,24 @@ fn mockCompositorThread(server_fd: i32, result: *ServerResult) void {
     });
     sendEmptyEvent(server_fd, tracked.pointer_id, 5);
 
+    while (tracked.move_serial == 0 or
+        tracked.resize_serial == 0 or
+        tracked.maximize_count == 0)
+        if (!readAndParse(server_fd, &tracked)) return;
+
+    result.move_seat_ok.store(
+        if (tracked.move_seat == tracked.seat_id) 1 else 0,
+        .release,
+    );
+    result.move_serial.store(tracked.move_serial, .release);
+    result.resize_seat_ok.store(
+        if (tracked.resize_seat == tracked.seat_id) 1 else 0,
+        .release,
+    );
+    result.resize_serial.store(tracked.resize_serial, .release);
+    result.resize_edge.store(tracked.resize_edge, .release);
+    result.maximize_count.store(tracked.maximize_count, .release);
+
     // Keyboard repeat_info -> enter -> Shift mod -> KEY_A press -> repeat -> release -> leave.
     sendWordsEvent(server_fd, tracked.keyboard_id, 5, &.{ 100, 15 });
     sendWordsEvent(server_fd, tracked.keyboard_id, 1, &.{
@@ -702,8 +771,23 @@ fn mockCompositorThread(server_fd: i32, result: *ServerResult) void {
     sendSimpleU32Event(server_fd, tracked.text_input_id, 1, tracked.surface_id);
 
     sendSimpleU32Event(server_fd, tracked.fractional_scale_id, 0, 240);
-    sendToplevelConfigure(server_fd, tracked.xdg_toplevel_id, 1000, 700);
+    sendToplevelConfigure(
+        server_fd,
+        tracked.xdg_toplevel_id,
+        1000,
+        700,
+        &.{1},
+    );
     sendSimpleU32Event(server_fd, tracked.xdg_surface_id, 0, 101);
+
+    while (tracked.unmaximize_count == 0 or tracked.minimize_count == 0)
+        if (!readAndParse(server_fd, &tracked)) return;
+
+    result.unmaximize_count.store(tracked.unmaximize_count, .release);
+    result.minimize_count.store(tracked.minimize_count, .release);
+
+    sendToplevelConfigure(server_fd, tracked.xdg_toplevel_id, 1000, 700, &.{});
+    sendSimpleU32Event(server_fd, tracked.xdg_surface_id, 0, 102);
     sendEmptyEvent(server_fd, tracked.xdg_toplevel_id, 1);
 
     // Closing before the client disconnects resets its connection mid-read.
@@ -907,5 +991,49 @@ test "wayland lifecycle over socketpair" {
     );
     try std.testing.expectEqual(@as(usize, 1), handler.frame_count);
     try std.testing.expectEqual(@as(usize, 1), handler.close_count);
+    try std.testing.expect(handler.seen_maximized);
+    try std.testing.expectEqual(@as(usize, 2), handler.maximized_change_count);
+    try std.testing.expect(!handler.maximized_at_close);
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.move_seat_ok.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 11),
+        server_result.move_serial.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.resize_seat_ok.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 11),
+        server_result.resize_serial.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 10),
+        server_result.resize_edge.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.maximize_count.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.unmaximize_count.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.minimize_count.load(.acquire),
+    );
     try std.testing.expectError(error.InvalidWindow, app.metrics(win_id));
+    try std.testing.expectError(error.InvalidWindow, app.startMove(win_id));
+    try std.testing.expectError(
+        error.InvalidWindow,
+        app.startResize(win_id, .bottom_right),
+    );
+    try std.testing.expectError(error.InvalidWindow, app.maximize(win_id));
+    try std.testing.expectError(error.InvalidWindow, app.unmaximize(win_id));
+    try std.testing.expectError(error.InvalidWindow, app.isMaximized(win_id));
+    try std.testing.expectError(error.InvalidWindow, app.minimize(win_id));
 }

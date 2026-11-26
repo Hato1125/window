@@ -5,6 +5,7 @@ pub const Error = error{
     InvalidWindow,
     LibraryNotFound,
     MissingGlobal,
+    MissingInputSerial,
     OutOfMemory,
     ProtocolError,
     SymbolNotFound,
@@ -157,6 +158,11 @@ pub const NativeHandle = union(enum) {
     windows: WindowsHandle,
 };
 
+pub const MaximizedChanged = struct {
+    window: WindowId,
+    maximized: bool,
+};
+
 pub const MetricsChanged = struct {
     window: WindowId,
     metrics: Metrics,
@@ -179,6 +185,17 @@ pub const ButtonState = enum {
 pub const WheelUnit = enum {
     lines,
     pixels,
+};
+
+pub const ResizeEdge = enum {
+    bottom,
+    bottom_left,
+    bottom_right,
+    left,
+    right,
+    top,
+    top_left,
+    top_right,
 };
 
 pub const Modifiers = packed struct(u8) {
@@ -410,6 +427,7 @@ pub const Event = union(enum) {
     focus_changed: FocusChanged,
     frame: WindowId,
     key: KeyEvent,
+    maximized_changed: MaximizedChanged,
     metrics_changed: MetricsChanged,
     pointer_button: PointerButtonEvent,
     pointer_entered: PointerEvent,
@@ -427,6 +445,7 @@ pub const Event = union(enum) {
             .focus_changed => |changed| changed.window,
             .frame => |id| id,
             .key => |ev| ev.window,
+            .maximized_changed => |changed| changed.window,
             .metrics_changed => |changed| changed.window,
             .pointer_button => |ev| ev.window,
             .pointer_entered => |ev| ev.window,
