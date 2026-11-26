@@ -1037,3 +1037,530 @@ test "wayland lifecycle over socketpair" {
     try std.testing.expectError(error.InvalidWindow, app.isMaximized(win_id));
     try std.testing.expectError(error.InvalidWindow, app.minimize(win_id));
 }
+
+const MultiTracked = struct {
+    registry_id: u32 = 0,
+    sync_id: u32 = 0,
+    compositor_id: u32 = 0,
+    wm_base_id: u32 = 0,
+    fractional_mgr_id: u32 = 0,
+    seat_id: u32 = 0,
+    pointer_id: u32 = 0,
+    keyboard_id: u32 = 0,
+    text_input_mgr_id: u32 = 0,
+    text_input_id: u32 = 0,
+    surfaces: [2]u32 = .{ 0, 0 },
+    surface_count: usize = 0,
+    xdg_surfaces: [2]u32 = .{ 0, 0 },
+    xdg_surface_count: usize = 0,
+    xdg_toplevels: [2]u32 = .{ 0, 0 },
+    xdg_toplevel_count: usize = 0,
+    fractional_scales: [2]u32 = .{ 0, 0 },
+    fractional_scale_count: usize = 0,
+    acked_count: u32 = 0,
+    text_input_enables: u32 = 0,
+    destroyed_surfaces: u32 = 0,
+};
+
+fn parseMultiClientStream(bytes: []const u8, tracked: *MultiTracked) void {
+    var pos: usize = 0;
+    while (pos + 8 <= bytes.len) {
+        const sender = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        const word1 = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .little);
+        const msg_len: usize = word1 >> 16;
+        const opcode: u16 = @truncate(word1);
+        if (msg_len < 8 or pos + msg_len > bytes.len) break;
+
+        const payload = bytes[pos + 8 .. pos + msg_len];
+        if (sender == 1 and opcode == 1 and payload.len >= 4) {
+            tracked.registry_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == 1 and opcode == 0 and payload.len >= 4) {
+            tracked.sync_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.registry_id and opcode == 0 and payload.len >= 12) {
+            const global_name = std.mem.readInt(u32, payload[0..4], .little);
+            const bound_id = std.mem.readInt(
+                u32,
+                payload[payload.len - 4 ..][0..4],
+                .little,
+            );
+            if (global_name == 1) tracked.compositor_id = bound_id;
+            if (global_name == 2) tracked.wm_base_id = bound_id;
+            if (global_name == 3) tracked.fractional_mgr_id = bound_id;
+            if (global_name == 5) tracked.seat_id = bound_id;
+            if (global_name == 7) tracked.text_input_mgr_id = bound_id;
+        } else if (sender == tracked.compositor_id and opcode == 0 and payload.len >= 4) {
+            if (tracked.surface_count < 2) {
+                tracked.surfaces[tracked.surface_count] = std.mem.readInt(
+                    u32,
+                    payload[0..4],
+                    .little,
+                );
+                tracked.surface_count += 1;
+            }
+        } else if (sender == tracked.seat_id and opcode == 0 and payload.len >= 4) {
+            tracked.pointer_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.seat_id and opcode == 1 and payload.len >= 4) {
+            tracked.keyboard_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.text_input_mgr_id and opcode == 1 and payload.len >= 4) {
+            tracked.text_input_id = std.mem.readInt(u32, payload[0..4], .little);
+        } else if (sender == tracked.text_input_id and opcode == 1) {
+            tracked.text_input_enables += 1;
+        } else if (sender == tracked.wm_base_id and opcode == 2 and payload.len >= 4) {
+            if (tracked.xdg_surface_count < 2) {
+                tracked.xdg_surfaces[tracked.xdg_surface_count] = std.mem.readInt(
+                    u32,
+                    payload[0..4],
+                    .little,
+                );
+                tracked.xdg_surface_count += 1;
+            }
+        } else if (sender == tracked.fractional_mgr_id and opcode == 1 and payload.len >= 4) {
+            if (tracked.fractional_scale_count < 2) {
+                tracked.fractional_scales[tracked.fractional_scale_count] = std.mem.readInt(
+                    u32,
+                    payload[0..4],
+                    .little,
+                );
+                tracked.fractional_scale_count += 1;
+            }
+        } else if (opcode == 1 and payload.len >= 4 and
+            ((tracked.xdg_surfaces[0] != 0 and sender == tracked.xdg_surfaces[0]) or
+                (tracked.xdg_surfaces[1] != 0 and sender == tracked.xdg_surfaces[1])))
+        {
+            if (tracked.xdg_toplevel_count < 2) {
+                tracked.xdg_toplevels[tracked.xdg_toplevel_count] = std.mem.readInt(
+                    u32,
+                    payload[0..4],
+                    .little,
+                );
+                tracked.xdg_toplevel_count += 1;
+            }
+        } else if (opcode == 4 and
+            ((tracked.xdg_surfaces[0] != 0 and sender == tracked.xdg_surfaces[0]) or
+                (tracked.xdg_surfaces[1] != 0 and sender == tracked.xdg_surfaces[1])))
+        {
+            tracked.acked_count += 1;
+        } else if (opcode == 0 and
+            ((tracked.surfaces[0] != 0 and sender == tracked.surfaces[0]) or
+                (tracked.surfaces[1] != 0 and sender == tracked.surfaces[1])))
+        {
+            tracked.destroyed_surfaces += 1;
+        }
+
+        pos += msg_len;
+    }
+}
+
+fn readAndParseMulti(fd: i32, tracked: *MultiTracked) bool {
+    var fds: [1]std.posix.pollfd = .{
+        .{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        },
+    };
+    const count = std.posix.poll(&fds, 2000) catch return false;
+    if (count == 0) return false;
+
+    var scratch: [1024]u8 = @splat(0);
+    const n = std.posix.read(fd, &scratch) catch return false;
+    if (n == 0) return false;
+
+    parseMultiClientStream(scratch[0..n], tracked);
+    return true;
+}
+
+const MultiServerResult = struct {
+    text_input_enables: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    destroyed_surfaces: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
+fn mockMultiWindowThread(server_fd: i32, result: *MultiServerResult) void {
+    defer _ = std.os.linux.close(server_fd);
+    var tracked: MultiTracked = .{};
+
+    while (tracked.sync_id == 0)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    sendGlobal(server_fd, tracked.registry_id, 1, "wl_compositor", 6) catch return;
+    sendGlobal(server_fd, tracked.registry_id, 2, "xdg_wm_base", 5) catch return;
+    sendGlobal(
+        server_fd,
+        tracked.registry_id,
+        3,
+        "wp_fractional_scale_manager_v1",
+        1,
+    ) catch return;
+    sendGlobal(server_fd, tracked.registry_id, 4, "wp_viewporter", 1) catch return;
+    sendGlobal(server_fd, tracked.registry_id, 5, "wl_seat", 8) catch return;
+    sendGlobal(
+        server_fd,
+        tracked.registry_id,
+        7,
+        "zwp_text_input_manager_v3",
+        1,
+    ) catch return;
+
+    sendSimpleU32Event(server_fd, tracked.sync_id, 0, 0);
+    sendSimpleU32Event(server_fd, 1, 1, tracked.sync_id);
+
+    while (tracked.seat_id == 0 or tracked.text_input_id == 0)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    sendSimpleU32Event(server_fd, tracked.seat_id, 0, 3);
+
+    while (tracked.xdg_toplevel_count < 1 or
+        tracked.fractional_scale_count < 1 or
+        tracked.pointer_id == 0 or
+        tracked.keyboard_id == 0)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    // Configure window 1 at 640x480 @ 1.0x.
+    sendSimpleU32Event(server_fd, tracked.fractional_scales[0], 0, 120);
+    sendToplevelConfigure(server_fd, tracked.xdg_toplevels[0], 640, 480, &.{});
+    sendSimpleU32Event(server_fd, tracked.xdg_surfaces[0], 0, 200);
+
+    // Wait for handler to create window 2 dynamically inside onEvent.
+    while (tracked.xdg_toplevel_count < 2 or
+        tracked.fractional_scale_count < 2 or
+        tracked.acked_count < 1)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    // Configure window 2 at 400x300 @ 2.0x.
+    sendSimpleU32Event(server_fd, tracked.fractional_scales[1], 0, 240);
+    sendToplevelConfigure(server_fd, tracked.xdg_toplevels[1], 400, 300, &.{});
+    sendSimpleU32Event(server_fd, tracked.xdg_surfaces[1], 0, 201);
+
+    while (tracked.acked_count < 2)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    // Pointer switches directly from window 1 to window 2 without an explicit leave.
+    sendWordsEvent(server_fd, tracked.pointer_id, 0, &.{
+        10,
+        tracked.surfaces[0],
+        f64ToWlFixed(10.0),
+        f64ToWlFixed(20.0),
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+    sendWordsEvent(server_fd, tracked.pointer_id, 0, &.{
+        12,
+        tracked.surfaces[1],
+        f64ToWlFixed(30.0),
+        f64ToWlFixed(40.0),
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+
+    // Keyboard enters window 1 (KEY_A), then switches directly to window 2 (KEY_B).
+    sendWordsEvent(server_fd, tracked.keyboard_id, 5, &.{ 0, 0 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 1, &.{
+        20,
+        tracked.surfaces[0],
+        0,
+    });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 21, 1, 30, 1 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 22, 2, 30, 0 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 1, &.{
+        24,
+        tracked.surfaces[1],
+        0,
+    });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 25, 3, 48, 1 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 26, 4, 48, 0 });
+
+    // IME enters window 1 (enabled), sends preedit, leaves, enters window 2 (disabled).
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 0, tracked.surfaces[0]);
+    while (tracked.text_input_enables < 1)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    sendPreeditEvent(server_fd, tracked.text_input_id, "あい", 0, 6) catch return;
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 5, 1);
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 1, tracked.surfaces[0]);
+    sendSimpleU32Event(server_fd, tracked.text_input_id, 0, tracked.surfaces[1]);
+
+    // Close window 1 while window 2 holds pointer & keyboard focus.
+    sendEmptyEvent(server_fd, tracked.xdg_toplevels[0], 1);
+    while (tracked.destroyed_surfaces < 1)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    // Stale leaves for destroyed window 1 must not drop window 2's live focus.
+    sendWordsEvent(server_fd, tracked.pointer_id, 1, &.{
+        27,
+        tracked.surfaces[0],
+    });
+    sendEmptyEvent(server_fd, tracked.pointer_id, 5);
+    sendWordsEvent(server_fd, tracked.keyboard_id, 2, &.{
+        28,
+        tracked.surfaces[0],
+    });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 29, 5, 46, 1 });
+    sendWordsEvent(server_fd, tracked.keyboard_id, 3, &.{ 30, 6, 46, 0 });
+
+    // Close window 2 so zero windows remain open.
+    sendEmptyEvent(server_fd, tracked.xdg_toplevels[1], 1);
+    while (tracked.destroyed_surfaces < 2)
+        if (!readAndParseMulti(server_fd, &tracked)) return;
+
+    result.text_input_enables.store(tracked.text_input_enables, .release);
+    result.destroyed_surfaces.store(tracked.destroyed_surfaces, .release);
+
+    var connected = true;
+    while (connected) connected = readAndParseMulti(server_fd, &tracked);
+}
+
+fn delayedWake(waker: Waker) void {
+    var ts: std.os.linux.timespec = .{
+        .sec = 0,
+        .nsec = 15 * std.time.ns_per_ms,
+    };
+    _ = std.os.linux.nanosleep(&ts, null);
+    waker.wake();
+}
+
+const MultiHandler = struct {
+    win1: WindowId,
+    win2: ?WindowId = null,
+    waker: Waker,
+    win1_closed: bool = false,
+    win2_closed: bool = false,
+    win1_events_after_close: usize = 0,
+    win1_metrics: ?Metrics = null,
+    win2_metrics: ?Metrics = null,
+    win1_frames: usize = 0,
+    win2_frames: usize = 0,
+    win1_pointer_pos: Point = .{
+        .x = 0.0,
+        .y = 0.0,
+    },
+    win2_pointer_pos: Point = .{
+        .x = 0.0,
+        .y = 0.0,
+    },
+    win1_pointer_left: usize = 0,
+    win2_pointer_left: usize = 0,
+    win1_focus_gained: usize = 0,
+    win1_focus_lost: usize = 0,
+    win2_focus_gained: usize = 0,
+    win2_focus_lost: usize = 0,
+    win1_key_a: bool = false,
+    win2_key_b: bool = false,
+    win2_key_c_after_w1_close: bool = false,
+    win1_commits: usize = 0,
+    win2_commits: usize = 0,
+    win1_preedits: usize = 0,
+    win2_preedits: usize = 0,
+    distinct_surfaces: bool = false,
+    wake_with_zero_windows: bool = false,
+
+    fn isWin2(self: *const MultiHandler, id: WindowId) bool {
+        return if (self.win2) |w2| id.eql(w2) else false;
+    }
+
+    pub fn onEvent(self: *MultiHandler, app: *App, event: Event) void {
+        if (event.windowId()) |id| {
+            if (self.win1_closed and id.eql(self.win1)) {
+                self.win1_events_after_close += 1;
+                return;
+            }
+        }
+
+        switch (event) {
+            .metrics_changed => |changed| {
+                if (changed.window.eql(self.win1)) {
+                    self.win1_metrics = changed.metrics;
+                    if (self.win2 == null) {
+                        const second = app.createWindow(.{
+                            .title = "win-2",
+                            .app_id = "dev.kumiki.test",
+                            .width = 400,
+                            .height = 300,
+                        }) catch return;
+                        self.win2 = second;
+                        app.requestFrame(second) catch return;
+
+                        const h1 = app.nativeHandle(self.win1) catch return;
+                        const h2 = app.nativeHandle(second) catch return;
+                        self.distinct_surfaces = switch (h1) {
+                            .wayland => |w1| switch (h2) {
+                                .wayland => |w2| w1.surface != w2.surface,
+                                .macos, .windows => false,
+                            },
+                            .macos, .windows => false,
+                        };
+                    }
+                } else if (self.isWin2(changed.window)) {
+                    self.win2_metrics = changed.metrics;
+                }
+            },
+            .frame => |id| {
+                if (id.eql(self.win1))
+                    self.win1_frames += 1
+                else if (self.isWin2(id))
+                    self.win2_frames += 1;
+            },
+            .pointer_entered => |ev| {
+                if (ev.window.eql(self.win1))
+                    self.win1_pointer_pos = ev.position
+                else if (self.isWin2(ev.window))
+                    self.win2_pointer_pos = ev.position;
+            },
+            .pointer_left => |id| {
+                if (id.eql(self.win1))
+                    self.win1_pointer_left += 1
+                else if (self.isWin2(id))
+                    self.win2_pointer_left += 1;
+            },
+            .focus_changed => |changed| {
+                if (changed.window.eql(self.win1)) {
+                    if (changed.focused)
+                        self.win1_focus_gained += 1
+                    else
+                        self.win1_focus_lost += 1;
+                } else if (self.isWin2(changed.window)) {
+                    if (changed.focused)
+                        self.win2_focus_gained += 1
+                    else
+                        self.win2_focus_lost += 1;
+                }
+            },
+            .key => |ev| {
+                if (ev.state != .pressed) return;
+                if (ev.window.eql(self.win1) and ev.physical == .key_a)
+                    self.win1_key_a = true
+                else if (self.isWin2(ev.window) and ev.physical == .key_b)
+                    self.win2_key_b = true
+                else if (self.isWin2(ev.window) and
+                    ev.physical == .key_c and
+                    self.win1_closed)
+                    self.win2_key_c_after_w1_close = true;
+            },
+            .text_committed => |ev| {
+                if (ev.window.eql(self.win1))
+                    self.win1_commits += 1
+                else if (self.isWin2(ev.window))
+                    self.win2_commits += 1;
+            },
+            .text_preedit => |ev| {
+                if (ev.window.eql(self.win1))
+                    self.win1_preedits += 1
+                else if (self.isWin2(ev.window))
+                    self.win2_preedits += 1;
+            },
+            .close_requested => |id| {
+                if (id.eql(self.win1)) {
+                    self.win1_closed = true;
+                    app.closeWindow(id) catch return;
+                } else if (self.isWin2(id)) {
+                    self.win2_closed = true;
+                    app.closeWindow(id) catch return;
+                    const thread = std.Thread.spawn(
+                        .{},
+                        delayedWake,
+                        .{self.waker},
+                    ) catch return;
+                    thread.detach();
+                }
+            },
+            .wake => {
+                if (self.win1_closed and self.win2_closed) {
+                    self.wake_with_zero_windows = true;
+                    app.quit();
+                }
+            },
+            .maximized_changed,
+            .pointer_button,
+            .pointer_moved,
+            .pointer_wheel,
+            .quit_requested,
+            => {},
+        }
+    }
+};
+
+test "multi-window routing, dynamic creation/closing, and zero-window run" {
+    if (builtin.os.tag != .linux) return;
+
+    const probe = std.c.dlopen(
+        "libwayland-client.so.0",
+        .{ .LAZY = true },
+    ) orelse return error.SkipZigTest;
+    _ = std.c.dlclose(probe);
+
+    var pair: [2]i32 = .{ -1, -1 };
+    const sock_type: u32 = std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, sock_type, 0, &pair);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+
+    var server_result: MultiServerResult = .{};
+    const server_thread = try std.Thread.spawn(
+        .{},
+        mockMultiWindowThread,
+        .{ pair[0], &server_result },
+    );
+    defer server_thread.join();
+
+    var app = try App.initWaylandFd(std.testing.allocator, pair[1]);
+    defer app.deinit();
+
+    const win1 = try app.createWindow(.{
+        .title = "win-1",
+        .app_id = "dev.kumiki.test",
+        .width = 640,
+        .height = 480,
+    });
+    try app.beginTextInput(win1, .{ .purpose = .normal });
+    try app.requestFrame(win1);
+
+    var handler: MultiHandler = .{
+        .win1 = win1,
+        .waker = app.waker(),
+    };
+    try app.run(&handler);
+
+    const win2 = handler.win2 orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!win1.eql(win2));
+    try std.testing.expect(handler.distinct_surfaces);
+
+    const m1 = handler.win1_metrics orelse return error.TestUnexpectedResult;
+    const m2 = handler.win2_metrics orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 640), m1.pixel_size.width);
+    try std.testing.expectEqual(@as(f64, 1.0), m1.scale);
+    try std.testing.expectEqual(@as(u32, 800), m2.pixel_size.width);
+    try std.testing.expectEqual(@as(f64, 2.0), m2.scale);
+
+    try std.testing.expectEqual(@as(usize, 1), handler.win1_frames);
+    try std.testing.expectEqual(@as(usize, 1), handler.win2_frames);
+    try std.testing.expectEqual(@as(f64, 10.0), handler.win1_pointer_pos.x);
+    try std.testing.expectEqual(@as(f64, 30.0), handler.win2_pointer_pos.x);
+    try std.testing.expectEqual(@as(usize, 1), handler.win1_pointer_left);
+    try std.testing.expectEqual(@as(usize, 0), handler.win2_pointer_left);
+
+    try std.testing.expectEqual(@as(usize, 1), handler.win1_focus_gained);
+    try std.testing.expectEqual(@as(usize, 1), handler.win1_focus_lost);
+    try std.testing.expectEqual(@as(usize, 1), handler.win2_focus_gained);
+    try std.testing.expectEqual(@as(usize, 0), handler.win2_focus_lost);
+    try std.testing.expect(handler.win1_key_a);
+    try std.testing.expect(handler.win2_key_b);
+    try std.testing.expect(handler.win2_key_c_after_w1_close);
+
+    if (std.c.dlopen("libxkbcommon.so.0", .{ .LAZY = true })) |xkb_probe| {
+        _ = std.c.dlclose(xkb_probe);
+        try std.testing.expect(handler.win1_commits >= 1);
+    }
+    try std.testing.expectEqual(@as(usize, 0), handler.win2_commits);
+    try std.testing.expect(handler.win1_preedits >= 2);
+    try std.testing.expectEqual(@as(usize, 0), handler.win2_preedits);
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        server_result.text_input_enables.load(.acquire),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 2),
+        server_result.destroyed_surfaces.load(.acquire),
+    );
+
+    try std.testing.expectEqual(@as(usize, 0), handler.win1_events_after_close);
+    try std.testing.expect(handler.wake_with_zero_windows);
+    try std.testing.expectError(error.InvalidWindow, app.metrics(win1));
+    try std.testing.expectError(error.InvalidWindow, app.metrics(win2));
+    try std.testing.expectError(error.InvalidWindow, app.closeWindow(win1));
+}

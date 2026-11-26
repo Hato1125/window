@@ -1793,6 +1793,17 @@ fn onKeyboardEvent(
         const surface_obj = args[1].object orelse return 0;
         const surface: *WlProxy = @ptrCast(surface_obj);
         const win_id = state.findWindowBySurface(surface) orelse return 0;
+        if (state.keyboard_window) |prev| {
+            if (!prev.eql(win_id)) {
+                state.enqueueEvent(.{
+                    .focus_changed = .{
+                        .window = prev,
+                        .focused = false,
+                    },
+                });
+            }
+        }
+
         state.keyboard_window = win_id;
         state.active_repeat = null;
         state.enqueueEvent(.{
@@ -1802,13 +1813,12 @@ fn onKeyboardEvent(
             },
         });
     } else if (opcode == protocol.wl_keyboard_event_leave) {
-        const surface_obj = args[1].object;
-        const leaving_win = if (surface_obj) |obj|
-            state.findWindowBySurface(@ptrCast(obj))
-        else
-            state.keyboard_window;
+        // Destroyed surfaces arrive as null; closeWindow already cleared their focus.
+        const surface_obj = args[1].object orelse return 0;
+        const leaving_win = state.findWindowBySurface(@ptrCast(surface_obj)) orelse return 0;
+
         if (state.keyboard_window) |current| {
-            if (leaving_win == null or current.eql(leaving_win.?)) {
+            if (current.eql(leaving_win)) {
                 state.keyboard_window = null;
                 state.active_repeat = null;
                 state.enqueueEvent(.{
@@ -1861,8 +1871,7 @@ fn onKeyboardEvent(
                     .window = win_id,
                     .evdev_code = evdev_code,
                     .physical = physical,
-                    .next_fire_ns = monotonicNowNs() +
-                        delay_ms * std.time.ns_per_ms,
+                    .next_fire_ns = monotonicNowNs() + delay_ms * std.time.ns_per_ms,
                     .interval_ns = @max(interval_ns, 1),
                 };
             } else {
@@ -2028,15 +2037,12 @@ fn onTextInputEvent(
                 sendTextInputEnable(state, entry_ptr.*);
         }
     } else if (opcode == protocol.text_input_event_leave) {
-        state.pending_text_input.reset(state.allocator);
-        const surface_obj = args[0].object;
-        const leaving_win = if (surface_obj) |obj|
-            state.findWindowBySurface(@ptrCast(obj))
-        else
-            state.text_input_window;
+        const surface_obj = args[0].object orelse return 0;
+        const leaving_win = state.findWindowBySurface(@ptrCast(surface_obj)) orelse return 0;
 
         if (state.text_input_window) |current| {
-            if (leaving_win == null or current.eql(leaving_win.?)) {
+            if (current.eql(leaving_win)) {
+                state.pending_text_input.reset(state.allocator);
                 state.text_input_window = null;
                 state.clearActivePreedit(current);
             }
@@ -2283,6 +2289,13 @@ fn onPointerEvent(
         const surface: *WlProxy = @ptrCast(surface_obj);
         const win_id = state.findWindowBySurface(surface) orelse return 0;
 
+        if (state.pointer_window) |prev| {
+            if (!prev.eql(win_id)) {
+                state.flushPendingWheel();
+                state.enqueueEvent(.{ .pointer_left = prev });
+            }
+        }
+
         state.pointer_window = win_id;
         state.pointer_position = .{
             .x = protocol.wlFixedToF64(args[2].fixed),
@@ -2297,15 +2310,13 @@ fn onPointerEvent(
             },
         });
     } else if (opcode == protocol.wl_pointer_event_leave) {
-        state.flushPendingWheel();
-        const surface_obj = args[1].object;
-        const leaving_win = if (surface_obj) |obj|
-            state.findWindowBySurface(@ptrCast(obj))
-        else
-            state.pointer_window;
+        const surface_obj = args[1].object orelse return 0;
+        const leaving_win = state.findWindowBySurface(@ptrCast(surface_obj)) orelse
+            return 0;
 
         if (state.pointer_window) |current| {
-            if (leaving_win == null or current.eql(leaving_win.?)) {
+            if (current.eql(leaving_win)) {
+                state.flushPendingWheel();
                 state.pointer_window = null;
                 state.enqueueEvent(.{ .pointer_left = current });
             }
