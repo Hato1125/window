@@ -401,9 +401,19 @@ pub const TextPreeditEvent = struct {
     cursor: ?PreeditCursor = null,
 };
 
+pub const PointerSample = struct {
+    position: Point,
+    /// Compositor time; only the differences between samples are meaningful.
+    time_us: u64,
+};
+
 pub const PointerEvent = struct {
     window: WindowId,
     position: Point,
+    /// Every position since the last delivery, oldest first and ending at
+    /// `position`. Empty unless the window keeps pointer history. Valid only
+    /// during the handler call.
+    samples: []const PointerSample = &.{},
 };
 
 pub const PointerButtonEvent = struct {
@@ -432,6 +442,9 @@ pub const Event = union(enum) {
     pointer_button: PointerButtonEvent,
     pointer_entered: PointerEvent,
     pointer_left: WindowId,
+    /// Arrives at most about once per display refresh with the latest
+    /// position. A held move is delivered before the window's next frame and
+    /// before its next pointer or key event.
     pointer_moved: PointerEvent,
     pointer_wheel: PointerWheelEvent,
     quit_requested: void,

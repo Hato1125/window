@@ -68,7 +68,9 @@ pub const wl_surface_event_leave: u32 = 1;
 pub const surface_event_preferred_scale: u32 = 2;
 
 pub const wl_output_release: u32 = 0;
+pub const wl_output_event_mode: u32 = 1;
 pub const wl_output_event_scale: u32 = 3;
+pub const output_mode_current: u32 = 0x1;
 
 pub const wl_seat_get_pointer: u32 = 0;
 pub const wl_seat_get_keyboard: u32 = 1;

@@ -25,6 +25,7 @@ pub const Point = types.Point;
 pub const PointerButton = types.PointerButton;
 pub const PointerButtonEvent = types.PointerButtonEvent;
 pub const PointerEvent = types.PointerEvent;
+pub const PointerSample = types.PointerSample;
 pub const PointerWheelEvent = types.PointerWheelEvent;
 pub const PreeditCursor = types.PreeditCursor;
 pub const Rect = types.Rect;
@@ -155,6 +156,15 @@ pub const App = struct {
         return switch (self.impl) {
             .unsupported => error.UnsupportedPlatform,
             .wayland => |*backend| backend.setCursorRect(id, rect),
+        };
+    }
+
+    /// Makes `pointer_moved` carry every position since its last delivery
+    /// in `samples`, for drawing or gesture input. Off by default.
+    pub fn setPointerHistory(self: *App, id: WindowId, keep: bool) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.setPointerHistory(id, keep),
         };
     }
 

@@ -18,6 +18,7 @@ const PreeditCursor = root.PreeditCursor;
 const Waker = root.Waker;
 const WheelUnit = root.WheelUnit;
 const WindowId = root.WindowId;
+const protocol = @import("protocol.zig");
 
 const TestHandler = struct {
     window_id: WindowId,
@@ -1563,4 +1564,410 @@ test "multi-window routing, dynamic creation/closing, and zero-window run" {
     try std.testing.expectError(error.InvalidWindow, app.metrics(win1));
     try std.testing.expectError(error.InvalidWindow, app.metrics(win2));
     try std.testing.expectError(error.InvalidWindow, app.closeWindow(win1));
+}
+
+// Global names the pointer mocks advertise.
+const global_compositor: u32 = 1;
+const global_wm_base: u32 = 2;
+const global_seat: u32 = 5;
+const global_output: u32 = 8;
+
+// Follows what a client asks of the mock compositor; keeps a partial
+// message until the rest of it arrives.
+const PointerMock = struct {
+    fd: i32,
+    buffer: [8192]u8 = undefined,
+    len: usize = 0,
+    registry_id: u32 = 0,
+    sync_id: u32 = 0,
+    sync_count: u32 = 0,
+    compositor_id: u32 = 0,
+    wm_base_id: u32 = 0,
+    seat_id: u32 = 0,
+    output_id: u32 = 0,
+    surface_id: u32 = 0,
+    xdg_surface_id: u32 = 0,
+    toplevel_id: u32 = 0,
+    pointer_id: u32 = 0,
+    acked_configure: bool = false,
+    frame_callback_id: u32 = 0,
+    frame_requests: u32 = 0,
+
+    // Reads what the client sent; false once it is gone or silent too long.
+    fn pump(self: *PointerMock) bool {
+        var fds: [1]std.posix.pollfd = .{
+            .{
+                .fd = self.fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            },
+        };
+        const count = std.posix.poll(&fds, 2000) catch return false;
+        if (count == 0) return false;
+
+        const free_space = self.buffer[self.len..];
+        const n = std.posix.read(self.fd, free_space) catch return false;
+        if (n == 0) return false;
+        self.len += n;
+
+        const bytes = self.buffer[0..self.len];
+        var pos: usize = 0;
+        while (pos + 8 <= bytes.len) {
+            const sender = word(bytes[pos..], 0);
+            const header = word(bytes[pos..], 1);
+            const msg_len: usize = header >> 16;
+            const opcode: u16 = @truncate(header);
+            if (msg_len < 8 or pos + msg_len > bytes.len) break;
+
+            self.parse(sender, opcode, bytes[pos + 8 .. pos + msg_len]);
+            pos += msg_len;
+        }
+        std.mem.copyForwards(u8, bytes[0 .. bytes.len - pos], bytes[pos..]);
+        self.len -= pos;
+
+        return true;
+    }
+
+    fn word(payload: []const u8, index: usize) u32 {
+        return std.mem.readInt(u32, payload[index * 4 ..][0..4], .little);
+    }
+
+    fn parse(
+        self: *PointerMock,
+        sender: u32,
+        opcode: u16,
+        payload: []const u8,
+    ) void {
+        if (sender == 1 and opcode == 1) {
+            self.registry_id = word(payload, 0);
+        } else if (sender == 1 and opcode == 0) {
+            self.sync_id = word(payload, 0);
+            self.sync_count += 1;
+        } else if (sender == self.registry_id and opcode == 0) {
+            self.bound(word(payload, 0), word(payload, payload.len / 4 - 1));
+        } else if (sender == self.compositor_id and opcode == 0) {
+            self.surface_id = word(payload, 0);
+        } else if (sender == self.wm_base_id and opcode == 2) {
+            self.xdg_surface_id = word(payload, 0);
+        } else if (sender == self.xdg_surface_id and opcode == 1) {
+            self.toplevel_id = word(payload, 0);
+        } else if (sender == self.xdg_surface_id and opcode == 4) {
+            self.acked_configure = true;
+        } else if (sender == self.seat_id and opcode == 0) {
+            self.pointer_id = word(payload, 0);
+        } else if (sender == self.surface_id and opcode == 3) {
+            self.frame_callback_id = word(payload, 0);
+            self.frame_requests += 1;
+        }
+    }
+
+    fn bound(self: *PointerMock, global_name: u32, id: u32) void {
+        switch (global_name) {
+            global_compositor => self.compositor_id = id,
+            global_wm_base => self.wm_base_id = id,
+            global_seat => self.seat_id = id,
+            global_output => self.output_id = id,
+            else => {},
+        }
+    }
+
+    fn waitFor(
+        self: *PointerMock,
+        comptime done: fn (*const PointerMock) bool,
+    ) bool {
+        while (!done(self)) if (!self.pump()) return false;
+
+        return true;
+    }
+
+    fn advertise(
+        self: *const PointerMock,
+        name: u32,
+        interface: []const u8,
+        version: u32,
+    ) !void {
+        try sendGlobal(self.fd, self.registry_id, name, interface, version);
+    }
+
+    fn answerSync(self: *const PointerMock) void {
+        sendSimpleU32Event(self.fd, self.sync_id, 0, 0);
+        sendSimpleU32Event(self.fd, 1, 1, self.sync_id);
+    }
+
+    fn answerFrame(self: *const PointerMock) void {
+        sendSimpleU32Event(self.fd, self.frame_callback_id, 0, 0);
+        sendSimpleU32Event(self.fd, 1, 1, self.frame_callback_id);
+    }
+
+    fn move(self: *const PointerMock, time_ms: u32, x: f64, y: f64) void {
+        sendWordsEvent(self.fd, self.pointer_id, 2, &.{
+            time_ms,
+            f64ToWlFixed(x),
+            f64ToWlFixed(y),
+        });
+        sendEmptyEvent(self.fd, self.pointer_id, 5);
+    }
+
+    // Configures the toplevel and waits until the client acknowledges it.
+    fn showWindow(self: *PointerMock) bool {
+        if (!self.waitFor(hasSeat)) return false;
+        sendSimpleU32Event(self.fd, self.seat_id, 0, seat_pointer_capability);
+        if (!self.waitFor(hasWindowAndPointer)) return false;
+
+        sendToplevelConfigure(self.fd, self.toplevel_id, 800, 600, &.{});
+        sendSimpleU32Event(self.fd, self.xdg_surface_id, 0, 100);
+
+        return self.waitFor(hasAcked);
+    }
+};
+
+const seat_pointer_capability: u32 = 1;
+
+fn hasRegistryAndSync(mock: *const PointerMock) bool {
+    return mock.registry_id != 0 and mock.sync_count >= 1;
+}
+
+fn hasSecondSync(mock: *const PointerMock) bool {
+    return mock.sync_count >= 2;
+}
+
+fn hasSeat(mock: *const PointerMock) bool {
+    return mock.seat_id != 0;
+}
+
+fn hasWindowAndPointer(mock: *const PointerMock) bool {
+    return mock.toplevel_id != 0 and mock.pointer_id != 0;
+}
+
+fn hasAcked(mock: *const PointerMock) bool {
+    return mock.acked_configure;
+}
+
+fn hasFrameRequest(mock: *const PointerMock) bool {
+    return mock.frame_requests >= 1;
+}
+
+fn sleepMs(ms: u64) void {
+    var ts: std.os.linux.timespec = .{
+        .sec = 0,
+        .nsec = @intCast(ms * std.time.ns_per_ms),
+    };
+    _ = std.os.linux.nanosleep(&ts, null);
+}
+
+// Refresh of the mock output, slow enough that a test can tell a wait for
+// it from the 60 Hz fallback.
+const mock_refresh_mhz: u32 = 20_000;
+
+fn mockThrottleThread(server_fd: i32) void {
+    defer _ = std.os.linux.close(server_fd);
+    var mock: PointerMock = .{ .fd = server_fd };
+
+    if (!mock.waitFor(hasRegistryAndSync)) return;
+    mock.advertise(global_compositor, "wl_compositor", 6) catch return;
+    mock.advertise(global_wm_base, "xdg_wm_base", 5) catch return;
+    mock.advertise(global_seat, "wl_seat", 8) catch return;
+    mock.advertise(global_output, "wl_output", 4) catch return;
+    mock.answerSync();
+
+    // A bound output makes the client wait one more round trip for its modes.
+    if (!mock.waitFor(hasSecondSync)) return;
+    sendWordsEvent(server_fd, mock.output_id, 1, &.{
+        1,
+        800,
+        600,
+        mock_refresh_mhz,
+    });
+    mock.answerSync();
+
+    if (!mock.showWindow()) return;
+    sendSimpleU32Event(server_fd, mock.surface_id, 0, mock.output_id);
+    if (!mock.waitFor(hasFrameRequest)) return;
+
+    // 20 moves right after entering: all held until one refresh has passed.
+    sendWordsEvent(server_fd, mock.pointer_id, 0, &.{
+        10,
+        mock.surface_id,
+        f64ToWlFixed(1.0),
+        f64ToWlFixed(1.0),
+    });
+    sendEmptyEvent(server_fd, mock.pointer_id, 5);
+    for (1..21) |x| mock.move(@intCast(1000 + x), @floatFromInt(x), 50.0);
+    sleepMs(120);
+
+    // After a quiet refresh the first move goes at once; the rest wait for
+    // the button, which must not overtake them.
+    for (101..106) |x| mock.move(@intCast(2000 + x), @floatFromInt(x), 60.0);
+    sendWordsEvent(server_fd, mock.pointer_id, 3, &.{
+        11,
+        2200,
+        protocol.evdev_btn_left,
+        1,
+    });
+    sendEmptyEvent(server_fd, mock.pointer_id, 5);
+    sleepMs(20);
+
+    // Within the refresh, moves wait for the frame the handler asked for
+    // and arrive just before it.
+    for (201..204) |x| mock.move(@intCast(3000 + x), @floatFromInt(x), 70.0);
+    mock.answerFrame();
+    sleepMs(20);
+
+    sendEmptyEvent(server_fd, mock.toplevel_id, 1);
+    while (mock.pump()) {}
+}
+
+const Delivery = struct {
+    kind: enum {
+        button,
+        entered,
+        frame,
+        moved,
+    },
+    x: f64 = 0.0,
+    sample_count: usize = 0,
+    at_ns: i128,
+};
+
+fn testNowNs() i128 {
+    var ts: std.c.timespec = .{
+        .sec = 0,
+        .nsec = 0,
+    };
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+const ThrottleHandler = struct {
+    window_id: WindowId,
+    deliveries: [16]Delivery = undefined,
+    count: usize = 0,
+    frames: usize = 0,
+    samples_end_at_position: bool = true,
+    samples_in_order: bool = true,
+
+    fn record(self: *ThrottleHandler, delivery: Delivery) void {
+        if (self.count == self.deliveries.len) return;
+        self.deliveries[self.count] = delivery;
+        self.count += 1;
+    }
+
+    fn check(self: *ThrottleHandler, moved: root.PointerEvent) void {
+        const samples = moved.samples;
+        if (samples.len == 0) return;
+        if (!samples[samples.len - 1].position.eql(moved.position))
+            self.samples_end_at_position = false;
+        for (samples[1..], samples[0 .. samples.len - 1]) |later, earlier| {
+            if (later.time_us <= earlier.time_us) self.samples_in_order = false;
+        }
+    }
+
+    pub fn onEvent(self: *ThrottleHandler, app: *App, event: Event) void {
+        switch (event) {
+            .frame => {
+                self.frames += 1;
+                self.record(.{
+                    .kind = .frame,
+                    .at_ns = testNowNs(),
+                });
+                if (self.frames > 1) return;
+                app.requestFrame(self.window_id) catch return;
+            },
+            .pointer_entered => |entered| self.record(.{
+                .kind = .entered,
+                .x = entered.position.x,
+                .at_ns = testNowNs(),
+            }),
+            .pointer_moved => |moved| {
+                self.check(moved);
+                self.record(.{
+                    .kind = .moved,
+                    .x = moved.position.x,
+                    .sample_count = moved.samples.len,
+                    .at_ns = testNowNs(),
+                });
+            },
+            .pointer_button => |pressed| self.record(.{
+                .kind = .button,
+                .x = pressed.position.x,
+                .at_ns = testNowNs(),
+            }),
+            .close_requested => |id| {
+                app.closeWindow(id) catch return;
+                app.quit();
+            },
+            else => {},
+        }
+    }
+};
+
+fn expectDelivery(
+    actual: Delivery,
+    kind: @FieldType(Delivery, "kind"),
+    x: f64,
+    sample_count: usize,
+) !void {
+    try std.testing.expectEqual(kind, actual.kind);
+    try std.testing.expectEqual(x, actual.x);
+    try std.testing.expectEqual(sample_count, actual.sample_count);
+}
+
+test "pointer moves are held to the output refresh and flushed in order" {
+    if (builtin.os.tag != .linux) return;
+
+    const probe = std.c.dlopen(
+        "libwayland-client.so.0",
+        .{ .LAZY = true },
+    ) orelse return error.SkipZigTest;
+    _ = std.c.dlclose(probe);
+
+    var pair: [2]i32 = .{ -1, -1 };
+    const sock_type: u32 = std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC;
+    const rc = std.os.linux.socketpair(
+        std.os.linux.AF.UNIX,
+        sock_type,
+        0,
+        &pair,
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+
+    const server_thread = try std.Thread.spawn(
+        .{},
+        mockThrottleThread,
+        .{pair[0]},
+    );
+    defer server_thread.join();
+
+    var app = try App.initWaylandFd(std.testing.allocator, pair[1]);
+    defer app.deinit();
+
+    const win_id = try app.createWindow(.{
+        .title = "throttle",
+        .app_id = "dev.kumiki.test",
+        .width = 800,
+        .height = 600,
+    });
+    try app.setPointerHistory(win_id, true);
+    try app.requestFrame(win_id);
+
+    var handler: ThrottleHandler = .{ .window_id = win_id };
+    try app.run(&handler);
+
+    const got = handler.deliveries[0..handler.count];
+    try std.testing.expectEqual(@as(usize, 8), got.len);
+    try expectDelivery(got[0], .frame, 0.0, 0);
+    try expectDelivery(got[1], .entered, 1.0, 0);
+    try expectDelivery(got[2], .moved, 20.0, 20);
+    try expectDelivery(got[3], .moved, 101.0, 1);
+    try expectDelivery(got[4], .moved, 105.0, 4);
+    try expectDelivery(got[5], .button, 105.0, 0);
+    try expectDelivery(got[6], .moved, 203.0, 3);
+    try expectDelivery(got[7], .frame, 0.0, 0);
+
+    // Held for the 20 Hz output's 50 ms, not the 60 Hz fallback's 17 ms.
+    const held_ns = got[2].at_ns - got[1].at_ns;
+    try std.testing.expect(held_ns >= 45 * std.time.ns_per_ms);
+    try std.testing.expect(handler.samples_end_at_position);
+    try std.testing.expect(handler.samples_in_order);
 }

@@ -23,6 +23,7 @@ const NativeHandle = types.NativeHandle;
 const PhysicalKey = types.PhysicalKey;
 const Point = types.Point;
 const PointerButton = types.PointerButton;
+const PointerSample = types.PointerSample;
 const PreeditCursor = types.PreeditCursor;
 const Rect = types.Rect;
 const ResizeEdge = types.ResizeEdge;
@@ -41,6 +42,23 @@ const OutputEntry = struct {
     global_name: u32,
     proxy: *WlProxy,
     scale: u32 = 1,
+    refresh_mhz: u32 = 0,
+};
+
+// Used until the compositor reports the refresh rate of the window's output.
+const default_refresh_mhz: u32 = 60_000;
+
+// Holds pointer moves back to one delivery per display refresh, since only
+// the latest position before a frame is ever drawn.
+const MoveThrottle = struct {
+    position: Point = .{
+        .x = 0.0,
+        .y = 0.0,
+    },
+    held: bool = false,
+    last_delivery_ns: i128 = std.math.minInt(i64),
+    keep_history: bool = false,
+    samples: std.ArrayList(PointerSample) = .empty,
 };
 
 const WindowEntry = struct {
@@ -69,6 +87,54 @@ const WindowEntry = struct {
     text_input_enabled: bool = false,
     text_input_config: TextInputConfig = .{},
     cursor_rect: ?Rect = null,
+    moves: MoveThrottle = .{},
+
+    fn refreshIntervalNs(self: *const WindowEntry) i128 {
+        var fastest_mhz: u32 = 0;
+        for (self.entered_outputs.items) |output_proxy| {
+            for (self.state.outputs.items) |output| {
+                if (output.proxy == output_proxy)
+                    fastest_mhz = @max(fastest_mhz, output.refresh_mhz);
+            }
+        }
+        const refresh_mhz: i128 = if (fastest_mhz > 0)
+            fastest_mhz
+        else
+            default_refresh_mhz;
+
+        return @divTrunc(std.time.ns_per_s * 1000, refresh_mhz);
+    }
+
+    fn moveDeadlineNs(self: *const WindowEntry) ?i128 {
+        if (!self.moves.held) return null;
+
+        return self.moves.last_delivery_ns + self.refreshIntervalNs();
+    }
+
+    // Hands the held move over as an event that owns its samples.
+    fn takeMove(self: *WindowEntry, now_ns: i128) ?Event {
+        if (!self.moves.held) return null;
+        self.moves.held = false;
+        self.moves.last_delivery_ns = now_ns;
+
+        const allocator = self.state.allocator;
+        var samples: []const PointerSample = &.{};
+        if (self.moves.samples.items.len > 0) {
+            samples = self.moves.samples.toOwnedSlice(allocator) catch fail: {
+                self.moves.samples.clearRetainingCapacity();
+                self.state.allocation_failed = true;
+                break :fail &.{};
+            };
+        }
+
+        return .{
+            .pointer_moved = .{
+                .window = self.id,
+                .position = self.moves.position,
+                .samples = samples,
+            },
+        };
+    }
 
     fn maxOutputScale(self: *const WindowEntry) u32 {
         var max_scale: u32 = 1;
@@ -197,6 +263,7 @@ const WindowEntry = struct {
         client.marshalDestroy(self.surface, protocol.wl_surface_destroy);
 
         self.entered_outputs.deinit(allocator);
+        self.moves.samples.deinit(allocator);
     }
 };
 
@@ -338,6 +405,9 @@ const State = struct {
 
     fn freeEventMemory(self: *State, event: Event) void {
         switch (event) {
+            .pointer_moved => |ev| {
+                if (ev.samples.len > 0) self.allocator.free(ev.samples);
+            },
             .text_committed => |ev| {
                 if (ev.text.len > 0) self.allocator.free(ev.text);
             },
@@ -396,9 +466,23 @@ const State = struct {
         });
     }
 
-    fn nextRepeatTimeoutMs(self: *const State) i32 {
-        const repeat = self.active_repeat orelse return -1;
-        const remaining_ns = repeat.next_fire_ns - monotonicNowNs();
+    fn nextDeadlineNs(self: *const State) ?i128 {
+        var deadline: ?i128 = if (self.active_repeat) |repeat|
+            repeat.next_fire_ns
+        else
+            null;
+        for (self.windows.slots.items) |slot| {
+            const entry = slot.value orelse continue;
+            const due = entry.moveDeadlineNs() orelse continue;
+            deadline = if (deadline) |earlier| @min(earlier, due) else due;
+        }
+
+        return deadline;
+    }
+
+    fn nextTimeoutMs(self: *const State) i32 {
+        const deadline = self.nextDeadlineNs() orelse return -1;
+        const remaining_ns = deadline - monotonicNowNs();
         if (remaining_ns <= 0) return 0;
 
         const remaining_ms = @divFloor(
@@ -410,11 +494,61 @@ const State = struct {
         return @intCast(remaining_ms);
     }
 
+    fn fireDueMoves(self: *State) void {
+        const now = monotonicNowNs();
+        for (self.windows.slots.items) |slot| {
+            const entry = slot.value orelse continue;
+            const deadline = entry.moveDeadlineNs() orelse continue;
+            if (now < deadline) continue;
+
+            const moved = entry.takeMove(now) orelse continue;
+            self.enqueueEvent(moved);
+        }
+    }
+
+    fn pointerEntry(self: *const State) ?*WindowEntry {
+        const win_id = self.pointer_window orelse return null;
+        const entry_ptr = self.windows.get(win_id) orelse return null;
+
+        return entry_ptr.*;
+    }
+
+    fn notePointerMove(
+        self: *State,
+        entry: *WindowEntry,
+        sample: PointerSample,
+    ) void {
+        const moves = &entry.moves;
+        moves.position = sample.position;
+        moves.held = true;
+        if (moves.keep_history) {
+            moves.samples.append(self.allocator, sample) catch {
+                self.allocation_failed = true;
+            };
+        }
+
+        const now = monotonicNowNs();
+        const interval = entry.refreshIntervalNs();
+        if (now - moves.last_delivery_ns < interval) return;
+
+        const moved = entry.takeMove(now) orelse return;
+        self.enqueueEvent(moved);
+    }
+
+    // Puts a held move ahead of the next pointer or key event, so that the
+    // handler knows where the pointer was when it happened.
+    fn flushPointerMove(self: *State) void {
+        const entry = self.pointerEntry() orelse return;
+        const moved = entry.takeMove(monotonicNowNs()) orelse return;
+        self.enqueueEvent(moved);
+    }
+
     fn fireDueRepeats(self: *State) void {
         const repeat = &(self.active_repeat orelse return);
         const now = monotonicNowNs();
         if (now < repeat.next_fire_ns) return;
 
+        self.flushPointerMove();
         const logical: LogicalKey = if (self.xkb) |*xkb|
             xkb.translateLogical(repeat.evdev_code)
         else
@@ -450,6 +584,7 @@ const State = struct {
         if (!self.pending_wheel.hasData()) return;
         defer self.pending_wheel.reset();
 
+        self.flushPointerMove();
         const win_id = self.pointer_window orelse return;
         const use_lines = self.pending_wheel.has_v120 and
             (self.pending_wheel.source == null or
@@ -783,6 +918,19 @@ pub const Backend = struct {
         _ = state.client.displayFlush(state.display);
     }
 
+    pub fn setPointerHistory(
+        self: *Backend,
+        id: WindowId,
+        keep: bool,
+    ) Error!void {
+        const entry_ptr = self.state.windows.get(id) orelse
+            return error.InvalidWindow;
+        const moves = &entry_ptr.*.moves;
+
+        moves.keep_history = keep;
+        if (!keep) moves.samples.clearAndFree(self.state.allocator);
+    }
+
     pub fn requestFrame(self: *Backend, id: WindowId) Error!void {
         const entry_ptr = self.state.windows.get(id) orelse
             return error.InvalidWindow;
@@ -984,6 +1132,7 @@ pub const Backend = struct {
 
         while (!state.should_quit) {
             state.fireDueRepeats();
+            state.fireDueMoves();
             if (state.client.displayDispatchPending(state.display) < 0)
                 return error.ProtocolError;
             try self.drainEvents(app_ptr, handler);
@@ -1001,7 +1150,7 @@ pub const Backend = struct {
                     return error.ProtocolError;
             }
 
-            const timeout_ms = state.nextRepeatTimeoutMs();
+            const timeout_ms = state.nextTimeoutMs();
             if (state.should_quit or
                 self.hasReadyFrame() or
                 state.pending_events.items.len > 0 or
@@ -1047,6 +1196,7 @@ pub const Backend = struct {
                 if (state.wake_pipe.drain()) state.enqueueEvent(.wake);
 
             state.fireDueRepeats();
+            state.fireDueMoves();
             try self.drainEvents(app_ptr, handler);
         }
     }
@@ -1104,6 +1254,13 @@ pub const Backend = struct {
                 continue;
 
             const win_id = entry.id;
+            // The frame is drawn with the latest pointer position.
+            if (entry.takeMove(monotonicNowNs())) |moved| {
+                handler.onEvent(app_ptr, moved);
+                state.freeEventMemory(moved);
+                if (state.should_quit) break;
+                if (!state.windows.contains(win_id)) continue;
+            }
             entry.frame_requested = false;
 
             var cb_args: [1]WlArgument = .{.{ .new_id = 0 }};
@@ -1141,6 +1298,7 @@ fn releasePointer(state: *State) void {
 
     state.pending_wheel.reset();
     if (state.pointer_window) |win_id| {
+        state.flushPointerMove();
         state.pointer_window = null;
         state.enqueueEvent(.{ .pointer_left = win_id });
     }
@@ -1464,10 +1622,18 @@ fn onOutputEvent(
     _: *const WlMessage,
     args: [*]const WlArgument,
 ) callconv(.c) c_int {
-    if (opcode != protocol.wl_output_event_scale) return 0;
-
     const mutable_raw = @constCast(impl orelse return 0);
     const output: *OutputEntry = @ptrCast(@alignCast(mutable_raw));
+
+    if (opcode == protocol.wl_output_event_mode) {
+        const is_current = (args[0].uint & protocol.output_mode_current) != 0;
+        const refresh_mhz = args[3].int;
+        if (is_current and refresh_mhz > 0)
+            output.refresh_mhz = @intCast(refresh_mhz);
+        return 0;
+    }
+    if (opcode != protocol.wl_output_event_scale) return 0;
+
     const factor = args[0].int;
     if (factor <= 0) return 0;
 
@@ -1846,6 +2012,7 @@ fn onKeyboardEvent(
         else
             .{ .named = .unidentified };
 
+        state.flushPointerMove();
         state.enqueueEvent(.{
             .key = .{
                 .window = win_id,
@@ -2290,9 +2457,12 @@ fn onPointerEvent(
         const surface_obj = args[1].object orelse return 0;
         const surface: *WlProxy = @ptrCast(surface_obj);
         const win_id = state.findWindowBySurface(surface) orelse return 0;
+        const entry_ptr = state.windows.get(win_id) orelse return 0;
+        const entry = entry_ptr.*;
 
         if (state.pointer_window) |prev| {
             if (!prev.eql(win_id)) {
+                state.flushPointerMove();
                 state.flushPendingWheel();
                 state.enqueueEvent(.{ .pointer_left = prev });
             }
@@ -2304,6 +2474,10 @@ fn onPointerEvent(
             .y = protocol.wlFixedToF64(args[3].fixed),
         };
         state.pending_wheel.reset();
+        // Entering delivers a position, so the next move waits a refresh.
+        entry.moves.held = false;
+        entry.moves.last_delivery_ns = monotonicNowNs();
+        entry.moves.samples.clearRetainingCapacity();
         applyDefaultCursor(state, args[0].uint);
         state.enqueueEvent(.{
             .pointer_entered = .{
@@ -2318,25 +2492,25 @@ fn onPointerEvent(
 
         if (state.pointer_window) |current| {
             if (current.eql(leaving_win)) {
+                state.flushPointerMove();
                 state.flushPendingWheel();
                 state.pointer_window = null;
                 state.enqueueEvent(.{ .pointer_left = current });
             }
         }
     } else if (opcode == protocol.wl_pointer_event_motion) {
-        const win_id = state.pointer_window orelse return 0;
+        const entry = state.pointerEntry() orelse return 0;
         state.pointer_position = .{
             .x = protocol.wlFixedToF64(args[1].fixed),
             .y = protocol.wlFixedToF64(args[2].fixed),
         };
-        state.enqueueEvent(.{
-            .pointer_moved = .{
-                .window = win_id,
-                .position = state.pointer_position,
-            },
+        state.notePointerMove(entry, .{
+            .position = state.pointer_position,
+            .time_us = @as(u64, args[0].uint) * std.time.us_per_ms,
         });
     } else if (opcode == protocol.wl_pointer_event_button) {
         const win_id = state.pointer_window orelse return 0;
+        state.flushPointerMove();
         const raw_button = args[2].uint;
         const raw_state = args[3].uint;
         const button_state: ButtonState =
