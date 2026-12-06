@@ -26,6 +26,7 @@ const PointerButton = types.PointerButton;
 const PointerSample = types.PointerSample;
 const PreeditCursor = types.PreeditCursor;
 const Rect = types.Rect;
+const RelativePointer = types.RelativePointer;
 const ResizeEdge = types.ResizeEdge;
 const TextInputConfig = types.TextInputConfig;
 const WheelUnit = types.WheelUnit;
@@ -88,6 +89,9 @@ const WindowEntry = struct {
     text_input_config: TextInputConfig = .{},
     cursor_rect: ?Rect = null,
     moves: MoveThrottle = .{},
+    relative_mode: RelativePointer = .off,
+    locked_pointer: ?*WlProxy = null,
+    pointer_locked: bool = false,
 
     fn refreshIntervalNs(self: *const WindowEntry) i128 {
         var fastest_mhz: u32 = 0;
@@ -243,6 +247,10 @@ const WindowEntry = struct {
             client.proxyDestroy(callback);
             self.frame_callback = null;
         }
+        if (self.locked_pointer) |locked| {
+            client.marshalDestroy(locked, protocol.locked_pointer_destroy);
+            self.locked_pointer = null;
+        }
         // Role and extension objects must be destroyed before wl_surface.
         if (self.decoration) |decoration| {
             client.marshalDestroy(
@@ -370,6 +378,9 @@ const State = struct {
     text_input_manager: ?*WlProxy = null,
     text_input_mgr_name: u32 = 0,
     text_input: ?*WlProxy = null,
+    relative_pointer_manager: ?*WlProxy = null,
+    relative_pointer: ?*WlProxy = null,
+    pointer_constraints: ?*WlProxy = null,
     fallback_cursor: ?FallbackCursor = null,
     fallback_cursor_tried: bool = false,
     seat: ?*WlProxy = null,
@@ -379,6 +390,7 @@ const State = struct {
     xkb: ?Xkb = null,
 
     pointer_window: ?WindowId = null,
+    pointer_enter_serial: ?u32 = null,
     pointer_position: Point = .{
         .x = 0.0,
         .y = 0.0,
@@ -702,10 +714,11 @@ pub const Backend = struct {
                 slot.value = null;
             }
         }
-        state.windows.deinit(allocator);
 
         // Releasing the pointer or text input can still enqueue leave/clear events.
+        // Releasing the pointer also walks the now empty window slots.
         cleanupGlobals(state);
+        state.windows.deinit(allocator);
         state.clearPendingEvents();
         state.pending_events.deinit(allocator);
         _ = state.client.displayFlush(state.display);
@@ -915,6 +928,7 @@ pub const Backend = struct {
 
         entry.destroyResources(state.allocator);
         state.allocator.destroy(entry);
+        try syncRelativePointer(state);
         _ = state.client.displayFlush(state.display);
     }
 
@@ -929,6 +943,25 @@ pub const Backend = struct {
 
         moves.keep_history = keep;
         if (!keep) moves.samples.clearAndFree(self.state.allocator);
+    }
+
+    pub fn setRelativePointer(
+        self: *Backend,
+        id: WindowId,
+        mode: RelativePointer,
+    ) Error!void {
+        const state = self.state;
+        const entry_ptr = state.windows.get(id) orelse
+            return error.InvalidWindow;
+        if (mode != .off and state.relative_pointer_manager == null)
+            return error.MissingGlobal;
+        if (mode == .locked and state.pointer_constraints == null)
+            return error.MissingGlobal;
+
+        entry_ptr.*.relative_mode = mode;
+        try syncRelativePointer(state);
+        try syncPointerLock(state, entry_ptr.*);
+        _ = state.client.displayFlush(state.display);
     }
 
     pub fn requestFrame(self: *Backend, id: WindowId) Error!void {
@@ -1289,19 +1322,146 @@ fn releasePointer(state: *State) void {
     }
 
     const pointer = state.pointer orelse return;
-    state.pointer = null;
 
+    // Objects made from the wl_pointer go before it.
+    destroyRelativePointer(state);
+    for (state.windows.slots.items) |slot| {
+        const entry = slot.value orelse continue;
+        const locked = entry.locked_pointer orelse continue;
+        state.client.marshalDestroy(locked, protocol.locked_pointer_destroy);
+        entry.locked_pointer = null;
+        entry.pointer_locked = false;
+    }
+
+    state.pointer = null;
     if (state.client.proxyGetVersion(pointer) >= 3)
         state.client.marshalDestroy(pointer, protocol.wl_pointer_release)
     else
         state.client.proxyDestroy(pointer);
 
     state.pending_wheel.reset();
+    state.pointer_enter_serial = null;
     if (state.pointer_window) |win_id| {
         state.flushPointerMove();
         state.pointer_window = null;
         state.enqueueEvent(.{ .pointer_left = win_id });
     }
+}
+
+fn destroyRelativePointer(state: *State) void {
+    const relative = state.relative_pointer orelse return;
+    state.relative_pointer = null;
+    state.client.marshalDestroy(relative, protocol.relative_pointer_destroy);
+}
+
+fn wantsRelativeMotion(state: *const State) bool {
+    for (state.windows.slots.items) |slot| {
+        const entry = slot.value orelse continue;
+        if (entry.relative_mode != .off) return true;
+    }
+
+    return false;
+}
+
+// The relative pointer belongs to the seat, so one serves every window.
+fn syncRelativePointer(state: *State) Error!void {
+    const pointer = state.pointer orelse return;
+    if (!wantsRelativeMotion(state)) {
+        destroyRelativePointer(state);
+        return;
+    }
+    if (state.relative_pointer != null) return;
+    const manager = state.relative_pointer_manager orelse return;
+
+    var args: [2]WlArgument = .{
+        .{ .new_id = 0 },
+        .{ .object = @ptrCast(pointer) },
+    };
+    const relative = try state.client.marshalConstructor(
+        manager,
+        protocol.relative_pointer_mgr_get,
+        &state.client.tables.relative_pointer,
+        &args,
+    );
+    errdefer state.client.marshalDestroy(
+        relative,
+        protocol.relative_pointer_destroy,
+    );
+
+    try state.client.addDispatcher(relative, onRelativePointerEvent, state);
+    state.relative_pointer = relative;
+}
+
+// A persistent lock comes back by itself whenever the window regains the
+// pointer, so it is made once and kept until the mode changes.
+fn syncPointerLock(state: *State, entry: *WindowEntry) Error!void {
+    if (entry.relative_mode != .locked) {
+        unlockPointer(state, entry);
+        return;
+    }
+    if (entry.locked_pointer != null) return;
+    const pointer = state.pointer orelse return;
+    const constraints = state.pointer_constraints orelse return;
+
+    var args: [5]WlArgument = .{
+        .{ .new_id = 0 },
+        .{ .object = @ptrCast(entry.surface) },
+        .{ .object = @ptrCast(pointer) },
+        .{ .object = null },
+        .{ .uint = protocol.constraint_lifetime_persistent },
+    };
+    const locked = try state.client.marshalConstructor(
+        constraints,
+        protocol.pointer_constraints_lock,
+        &state.client.tables.locked_pointer,
+        &args,
+    );
+    errdefer state.client.marshalDestroy(
+        locked,
+        protocol.locked_pointer_destroy,
+    );
+
+    try state.client.addDispatcher(locked, onLockedPointerEvent, entry);
+    entry.locked_pointer = locked;
+}
+
+fn unlockPointer(state: *State, entry: *WindowEntry) void {
+    const locked = entry.locked_pointer orelse return;
+    entry.locked_pointer = null;
+    state.client.marshalDestroy(locked, protocol.locked_pointer_destroy);
+
+    const was_locked = entry.pointer_locked;
+    entry.pointer_locked = false;
+    if (was_locked) showCursorOver(state, entry);
+}
+
+fn syncPointerConstraints(state: *State) Error!void {
+    try syncRelativePointer(state);
+    for (state.windows.slots.items) |slot| {
+        const entry = slot.value orelse continue;
+        try syncPointerLock(state, entry);
+    }
+}
+
+fn hideCursor(state: *State) void {
+    const pointer = state.pointer orelse return;
+    const serial = state.pointer_enter_serial orelse return;
+
+    var args: [4]WlArgument = .{
+        .{ .uint = serial },
+        .{ .object = null },
+        .{ .int = 0 },
+        .{ .int = 0 },
+    };
+    state.client.marshal(pointer, protocol.wl_pointer_set_cursor, &args);
+}
+
+fn showCursorOver(state: *State, entry: *const WindowEntry) void {
+    const win_id = state.pointer_window orelse return;
+    if (!win_id.eql(entry.id)) return;
+    const serial = state.pointer_enter_serial orelse return;
+
+    applyDefaultCursor(state, serial);
 }
 
 fn releaseKeyboard(state: *State) void {
@@ -1408,6 +1568,14 @@ fn cleanupGlobals(state: *State) void {
 
     if (state.text_input_manager) |mgr|
         client.marshalDestroy(mgr, protocol.text_input_mgr_destroy);
+    if (state.relative_pointer_manager) |mgr|
+        client.marshalDestroy(mgr, protocol.relative_pointer_mgr_destroy);
+    if (state.pointer_constraints) |constraints| {
+        client.marshalDestroy(
+            constraints,
+            protocol.pointer_constraints_destroy,
+        );
+    }
     if (state.cursor_shape_manager) |mgr|
         client.marshalDestroy(mgr, protocol.cursor_shape_mgr_destroy);
     if (state.decoration_manager) |mgr|
@@ -1549,6 +1717,26 @@ fn bindGlobal(
         );
         state.text_input_mgr_name = name;
         try ensureTextInput(state);
+    } else if (std.mem.eql(
+        u8,
+        iface_name,
+        "zwp_relative_pointer_manager_v1",
+    ) and state.relative_pointer_manager == null) {
+        state.relative_pointer_manager = try client.bindRegistry(
+            state.registry,
+            name,
+            &tables.relative_pointer_manager,
+            1,
+        );
+    } else if (std.mem.eql(u8, iface_name, "zwp_pointer_constraints_v1") and
+        state.pointer_constraints == null)
+    {
+        state.pointer_constraints = try client.bindRegistry(
+            state.registry,
+            name,
+            &tables.pointer_constraints,
+            1,
+        );
     } else if (std.mem.eql(u8, iface_name, "wl_shm") and state.shm == null) {
         state.shm = try client.bindRegistry(
             state.registry,
@@ -1900,6 +2088,9 @@ fn onSeatEvent(
                 return 0;
             };
             state.pointer = pointer;
+            syncPointerConstraints(state) catch {
+                state.allocation_failed = true;
+            };
         }
     } else {
         releasePointer(state);
@@ -2469,6 +2660,7 @@ fn onPointerEvent(
         }
 
         state.pointer_window = win_id;
+        state.pointer_enter_serial = args[0].uint;
         state.pointer_position = .{
             .x = protocol.wlFixedToF64(args[2].fixed),
             .y = protocol.wlFixedToF64(args[3].fixed),
@@ -2478,7 +2670,10 @@ fn onPointerEvent(
         entry.moves.held = false;
         entry.moves.last_delivery_ns = monotonicNowNs();
         entry.moves.samples.clearRetainingCapacity();
-        applyDefaultCursor(state, args[0].uint);
+        if (entry.pointer_locked)
+            hideCursor(state)
+        else
+            applyDefaultCursor(state, args[0].uint);
         state.enqueueEvent(.{
             .pointer_entered = .{
                 .window = win_id,
@@ -2571,6 +2766,61 @@ fn onPointerEvent(
         }
     } else if (opcode == protocol.wl_pointer_event_frame) {
         state.flushPendingWheel();
+    }
+
+    return 0;
+}
+
+fn onRelativePointerEvent(
+    impl: ?*const anyopaque,
+    _: ?*anyopaque,
+    opcode: u32,
+    _: *const WlMessage,
+    args: [*]const WlArgument,
+) callconv(.c) c_int {
+    if (opcode != protocol.relative_pointer_event_motion) return 0;
+
+    const mutable_raw = @constCast(impl orelse return 0);
+    const state: *State = @ptrCast(@alignCast(mutable_raw));
+    const entry = state.pointerEntry() orelse return 0;
+    if (entry.relative_mode == .off) return 0;
+
+    const time_us = (@as(u64, args[0].uint) << 32) | args[1].uint;
+    state.enqueueEvent(.{
+        .pointer_relative = .{
+            .window = entry.id,
+            .delta = .{
+                .x = protocol.wlFixedToF64(args[2].fixed),
+                .y = protocol.wlFixedToF64(args[3].fixed),
+            },
+            .unaccelerated = .{
+                .x = protocol.wlFixedToF64(args[4].fixed),
+                .y = protocol.wlFixedToF64(args[5].fixed),
+            },
+            .time_us = time_us,
+        },
+    });
+
+    return 0;
+}
+
+fn onLockedPointerEvent(
+    impl: ?*const anyopaque,
+    _: ?*anyopaque,
+    opcode: u32,
+    _: *const WlMessage,
+    _: [*]const WlArgument,
+) callconv(.c) c_int {
+    const mutable_raw = @constCast(impl orelse return 0);
+    const entry: *WindowEntry = @ptrCast(@alignCast(mutable_raw));
+
+    if (opcode == protocol.locked_pointer_event_locked) {
+        entry.pointer_locked = true;
+        const win_id = entry.state.pointer_window orelse return 0;
+        if (win_id.eql(entry.id)) hideCursor(entry.state);
+    } else if (opcode == protocol.locked_pointer_event_unlocked) {
+        entry.pointer_locked = false;
+        showCursorOver(entry.state, entry);
     }
 
     return 0;

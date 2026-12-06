@@ -416,6 +416,24 @@ pub const PointerEvent = struct {
     samples: []const PointerSample = &.{},
 };
 
+pub const RelativeMotion = struct {
+    window: WindowId,
+    /// Movement with the compositor's pointer acceleration applied.
+    delta: Point,
+    /// Movement as the device reported it.
+    unaccelerated: Point,
+    time_us: u64,
+};
+
+pub const RelativePointer = enum {
+    /// Delivers `pointer_relative` and holds the cursor still and hidden
+    /// while the window has the pointer.
+    locked,
+    off,
+    /// Delivers `pointer_relative` while the cursor keeps moving.
+    on,
+};
+
 pub const PointerButtonEvent = struct {
     window: WindowId,
     position: Point,
@@ -446,6 +464,8 @@ pub const Event = union(enum) {
     /// position. A held move is delivered before the window's next frame and
     /// before its next pointer or key event.
     pointer_moved: PointerEvent,
+    /// Arrives for every movement while the window turns relative motion on.
+    pointer_relative: RelativeMotion,
     pointer_wheel: PointerWheelEvent,
     quit_requested: void,
     text_committed: TextCommitEvent,
@@ -464,6 +484,7 @@ pub const Event = union(enum) {
             .pointer_entered => |ev| ev.window,
             .pointer_left => |id| id,
             .pointer_moved => |ev| ev.window,
+            .pointer_relative => |ev| ev.window,
             .pointer_wheel => |ev| ev.window,
             .text_committed => |ev| ev.window,
             .text_preedit => |ev| ev.window,

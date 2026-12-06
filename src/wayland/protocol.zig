@@ -179,6 +179,18 @@ pub const cursor_shape_device_destroy: u32 = 0;
 pub const cursor_shape_device_set_shape: u32 = 1;
 pub const cursor_shape_default: u32 = 1;
 
+pub const relative_pointer_mgr_destroy: u32 = 0;
+pub const relative_pointer_mgr_get: u32 = 1;
+pub const relative_pointer_destroy: u32 = 0;
+pub const relative_pointer_event_motion: u32 = 0;
+
+pub const pointer_constraints_destroy: u32 = 0;
+pub const pointer_constraints_lock: u32 = 1;
+pub const constraint_lifetime_persistent: u32 = 2;
+pub const locked_pointer_destroy: u32 = 0;
+pub const locked_pointer_event_locked: u32 = 0;
+pub const locked_pointer_event_unlocked: u32 = 1;
+
 pub const text_input_mgr_destroy: u32 = 0;
 pub const text_input_mgr_get: u32 = 1;
 pub const text_input_destroy: u32 = 0;
@@ -212,7 +224,10 @@ pub const content_purpose_email: u32 = 6;
 pub const content_purpose_password: u32 = 8;
 pub const content_purpose_pin: u32 = 9;
 
-const null_types: [4]?*const WlInterface = .{
+// As long as the longest message that has no object arguments.
+const null_types: [6]?*const WlInterface = .{
+    null,
+    null,
     null,
     null,
     null,
@@ -251,6 +266,8 @@ pub const ProtocolTables = struct {
     types_get_cursor_tablet: [2]?*const WlInterface,
     types_get_text_input: [2]?*const WlInterface,
     types_text_input_surface: [1]?*const WlInterface,
+    types_get_relative_pointer: [2]?*const WlInterface,
+    types_lock_pointer: [5]?*const WlInterface,
 
     wm_base_requests: [4]WlMessage,
     wm_base_events: [1]WlMessage,
@@ -274,6 +291,13 @@ pub const ProtocolTables = struct {
     text_input_mgr_requests: [2]WlMessage,
     text_input_requests: [8]WlMessage,
     text_input_events: [6]WlMessage,
+    relative_pointer_mgr_requests: [2]WlMessage,
+    relative_pointer_requests: [1]WlMessage,
+    relative_pointer_events: [1]WlMessage,
+    // Only the requests in use; libwayland checks just the opcodes sent.
+    pointer_constraints_requests: [2]WlMessage,
+    locked_pointer_requests: [1]WlMessage,
+    locked_pointer_events: [2]WlMessage,
 
     xdg_wm_base: WlInterface,
     xdg_positioner: WlInterface,
@@ -290,6 +314,10 @@ pub const ProtocolTables = struct {
     cursor_shape_device: WlInterface,
     text_input_manager: WlInterface,
     text_input: WlInterface,
+    relative_pointer_manager: WlInterface,
+    relative_pointer: WlInterface,
+    pointer_constraints: WlInterface,
+    locked_pointer: WlInterface,
 
     pub fn initInPlace(self: *ProtocolTables, core: CoreInterfaces) void {
         self.core = core;
@@ -351,6 +379,18 @@ pub const ProtocolTables = struct {
             core.wl_seat,
         };
         self.types_text_input_surface = .{core.wl_surface};
+        self.types_get_relative_pointer = .{
+            &self.relative_pointer,
+            core.wl_pointer,
+        };
+        // The region is always null, so its interface is never needed.
+        self.types_lock_pointer = .{
+            &self.locked_pointer,
+            core.wl_surface,
+            core.wl_pointer,
+            null,
+            null,
+        };
 
         self.wm_base_requests = .{
             msg("destroy", "", &null_types),
@@ -487,6 +527,29 @@ pub const ProtocolTables = struct {
             msg("done", "u", &null_types),
         };
 
+        self.relative_pointer_mgr_requests = .{
+            msg("destroy", "", &null_types),
+            msg("get_relative_pointer", "no", &self.types_get_relative_pointer),
+        };
+        self.relative_pointer_requests = .{
+            msg("destroy", "", &null_types),
+        };
+        self.relative_pointer_events = .{
+            msg("relative_motion", "uuffff", &null_types),
+        };
+
+        self.pointer_constraints_requests = .{
+            msg("destroy", "", &null_types),
+            msg("lock_pointer", "noo?ou", &self.types_lock_pointer),
+        };
+        self.locked_pointer_requests = .{
+            msg("destroy", "", &null_types),
+        };
+        self.locked_pointer_events = .{
+            msg("locked", "", &null_types),
+            msg("unlocked", "", &null_types),
+        };
+
         self.xdg_wm_base = iface(
             "xdg_wm_base",
             7,
@@ -576,6 +639,30 @@ pub const ProtocolTables = struct {
             1,
             &self.text_input_requests,
             &self.text_input_events,
+        );
+        self.relative_pointer_manager = iface(
+            "zwp_relative_pointer_manager_v1",
+            1,
+            &self.relative_pointer_mgr_requests,
+            &.{},
+        );
+        self.relative_pointer = iface(
+            "zwp_relative_pointer_v1",
+            1,
+            &self.relative_pointer_requests,
+            &self.relative_pointer_events,
+        );
+        self.pointer_constraints = iface(
+            "zwp_pointer_constraints_v1",
+            1,
+            &self.pointer_constraints_requests,
+            &.{},
+        );
+        self.locked_pointer = iface(
+            "zwp_locked_pointer_v1",
+            1,
+            &self.locked_pointer_requests,
+            &self.locked_pointer_events,
         );
     }
 };

@@ -29,6 +29,8 @@ pub const PointerSample = types.PointerSample;
 pub const PointerWheelEvent = types.PointerWheelEvent;
 pub const PreeditCursor = types.PreeditCursor;
 pub const Rect = types.Rect;
+pub const RelativeMotion = types.RelativeMotion;
+pub const RelativePointer = types.RelativePointer;
 pub const ResizeEdge = types.ResizeEdge;
 pub const Size = types.Size;
 pub const TextCommitEvent = types.TextCommitEvent;
@@ -165,6 +167,20 @@ pub const App = struct {
         return switch (self.impl) {
             .unsupported => error.UnsupportedPlatform,
             .wayland => |*backend| backend.setPointerHistory(id, keep),
+        };
+    }
+
+    /// Turns `pointer_relative` delivery on or off for a window, optionally
+    /// locking the cursor in place, e.g. for a game camera. Fails with
+    /// `error.MissingGlobal` when the compositor lacks the needed protocol.
+    pub fn setRelativePointer(
+        self: *App,
+        id: WindowId,
+        mode: RelativePointer,
+    ) Error!void {
+        return switch (self.impl) {
+            .unsupported => error.UnsupportedPlatform,
+            .wayland => |*backend| backend.setRelativePointer(id, mode),
         };
     }
 

@@ -192,7 +192,7 @@ const TestHandler = struct {
                     self.wheel_count += 1;
                 }
             },
-            .quit_requested => {},
+            .pointer_relative, .quit_requested => {},
             .text_committed => |ev| {
                 if (!ev.window.eql(self.window_id)) return;
                 self.commit_count += 1;
@@ -1470,6 +1470,7 @@ const MultiHandler = struct {
             .maximized_changed,
             .pointer_button,
             .pointer_moved,
+            .pointer_relative,
             .pointer_wheel,
             .quit_requested,
             => {},
@@ -1570,7 +1571,10 @@ test "multi-window routing, dynamic creation/closing, and zero-window run" {
 const global_compositor: u32 = 1;
 const global_wm_base: u32 = 2;
 const global_seat: u32 = 5;
+const global_cursor_shape: u32 = 6;
 const global_output: u32 = 8;
+const global_relative_pointer: u32 = 9;
+const global_pointer_constraints: u32 = 10;
 
 // Follows what a client asks of the mock compositor; keeps a partial
 // message until the rest of it arrives.
@@ -1585,13 +1589,25 @@ const PointerMock = struct {
     wm_base_id: u32 = 0,
     seat_id: u32 = 0,
     output_id: u32 = 0,
+    cursor_shape_mgr_id: u32 = 0,
+    cursor_shape_device_id: u32 = 0,
+    cursor_shape_sets: u32 = 0,
+    relative_mgr_id: u32 = 0,
+    constraints_id: u32 = 0,
     surface_id: u32 = 0,
+    surface_destroyed: bool = false,
     xdg_surface_id: u32 = 0,
     toplevel_id: u32 = 0,
     pointer_id: u32 = 0,
     acked_configure: bool = false,
     frame_callback_id: u32 = 0,
     frame_requests: u32 = 0,
+    relative_id: u32 = 0,
+    relative_destroyed: bool = false,
+    locked_id: u32 = 0,
+    lock_args: [4]u32 = @splat(0),
+    locked_destroyed: bool = false,
+    hidden_cursor_serial: u32 = 0,
 
     // Reads what the client sent; false once it is gone or silent too long.
     fn pump(self: *PointerMock) bool {
@@ -1655,9 +1671,28 @@ const PointerMock = struct {
             self.acked_configure = true;
         } else if (sender == self.seat_id and opcode == 0) {
             self.pointer_id = word(payload, 0);
+        } else if (sender == self.surface_id and opcode == 0) {
+            self.surface_destroyed = true;
         } else if (sender == self.surface_id and opcode == 3) {
             self.frame_callback_id = word(payload, 0);
             self.frame_requests += 1;
+        } else if (sender == self.cursor_shape_mgr_id and opcode == 1) {
+            self.cursor_shape_device_id = word(payload, 0);
+        } else if (sender == self.cursor_shape_device_id and opcode == 1) {
+            self.cursor_shape_sets += 1;
+        } else if (sender == self.pointer_id and opcode == 0) {
+            const hides = word(payload, 1) == 0;
+            if (hides) self.hidden_cursor_serial = word(payload, 0);
+        } else if (sender == self.relative_mgr_id and opcode == 1) {
+            self.relative_id = word(payload, 0);
+        } else if (sender == self.constraints_id and opcode == 1) {
+            self.locked_id = word(payload, 0);
+            for (&self.lock_args, 1..) |*arg, index|
+                arg.* = word(payload, index);
+        } else if (sender != 0 and sender == self.relative_id and opcode == 0) {
+            self.relative_destroyed = true;
+        } else if (sender != 0 and sender == self.locked_id and opcode == 0) {
+            self.locked_destroyed = true;
         }
     }
 
@@ -1666,7 +1701,10 @@ const PointerMock = struct {
             global_compositor => self.compositor_id = id,
             global_wm_base => self.wm_base_id = id,
             global_seat => self.seat_id = id,
+            global_cursor_shape => self.cursor_shape_mgr_id = id,
             global_output => self.output_id = id,
+            global_relative_pointer => self.relative_mgr_id = id,
+            global_pointer_constraints => self.constraints_id = id,
             else => {},
         }
     }
@@ -1745,6 +1783,22 @@ fn hasAcked(mock: *const PointerMock) bool {
 
 fn hasFrameRequest(mock: *const PointerMock) bool {
     return mock.frame_requests >= 1;
+}
+
+fn hasRelativeAndLock(mock: *const PointerMock) bool {
+    return mock.relative_id != 0 and mock.locked_id != 0;
+}
+
+fn hasHiddenCursor(mock: *const PointerMock) bool {
+    return mock.hidden_cursor_serial != 0;
+}
+
+fn hasReleasedRelative(mock: *const PointerMock) bool {
+    return mock.relative_destroyed and mock.locked_destroyed;
+}
+
+fn hasDestroyedSurface(mock: *const PointerMock) bool {
+    return mock.surface_destroyed;
 }
 
 fn sleepMs(ms: u64) void {
@@ -1949,6 +2003,11 @@ test "pointer moves are held to the output refresh and flushed in order" {
         .height = 600,
     });
     try app.setPointerHistory(win_id, true);
+    try std.testing.expectError(
+        error.MissingGlobal,
+        app.setRelativePointer(win_id, .on),
+    );
+    try app.setRelativePointer(win_id, .off);
     try app.requestFrame(win_id);
 
     var handler: ThrottleHandler = .{ .window_id = win_id };
@@ -1970,4 +2029,148 @@ test "pointer moves are held to the output refresh and flushed in order" {
     try std.testing.expect(held_ns >= 45 * std.time.ns_per_ms);
     try std.testing.expect(handler.samples_end_at_position);
     try std.testing.expect(handler.samples_in_order);
+}
+
+fn mockRelativeThread(server_fd: i32, result: *PointerMock) void {
+    defer _ = std.os.linux.close(server_fd);
+    var mock: PointerMock = .{ .fd = server_fd };
+    defer result.* = mock;
+
+    if (!mock.waitFor(hasRegistryAndSync)) return;
+    mock.advertise(global_compositor, "wl_compositor", 6) catch return;
+    mock.advertise(global_wm_base, "xdg_wm_base", 5) catch return;
+    mock.advertise(global_seat, "wl_seat", 8) catch return;
+    mock.advertise(
+        global_cursor_shape,
+        "wp_cursor_shape_manager_v1",
+        1,
+    ) catch return;
+    mock.advertise(
+        global_relative_pointer,
+        "zwp_relative_pointer_manager_v1",
+        1,
+    ) catch return;
+    mock.advertise(
+        global_pointer_constraints,
+        "zwp_pointer_constraints_v1",
+        1,
+    ) catch return;
+    mock.answerSync();
+
+    if (!mock.showWindow()) return;
+    if (!mock.waitFor(hasFrameRequest)) return;
+
+    sendWordsEvent(server_fd, mock.pointer_id, 0, &.{
+        30,
+        mock.surface_id,
+        f64ToWlFixed(5.0),
+        f64ToWlFixed(5.0),
+    });
+    sendEmptyEvent(server_fd, mock.pointer_id, 5);
+
+    // Entering makes the handler lock the pointer.
+    if (!mock.waitFor(hasRelativeAndLock)) return;
+    sendEmptyEvent(server_fd, mock.locked_id, 0);
+    if (!mock.waitFor(hasHiddenCursor)) return;
+
+    sendWordsEvent(server_fd, mock.relative_id, 0, &.{
+        1,
+        5,
+        f64ToWlFixed(1.5),
+        f64ToWlFixed(-2.25),
+        f64ToWlFixed(3.0),
+        f64ToWlFixed(-4.5),
+    });
+
+    // The first relative motion makes the handler turn it off again.
+    if (!mock.waitFor(hasReleasedRelative)) return;
+    sendEmptyEvent(server_fd, mock.toplevel_id, 1);
+    _ = mock.waitFor(hasDestroyedSurface);
+}
+
+const RelativeHandler = struct {
+    window_id: WindowId,
+    motions: usize = 0,
+    motion: ?root.RelativeMotion = null,
+
+    pub fn onEvent(self: *RelativeHandler, app: *App, event: Event) void {
+        switch (event) {
+            .pointer_entered => {
+                const id = self.window_id;
+                app.setRelativePointer(id, .locked) catch return;
+            },
+            .pointer_relative => |motion| {
+                self.motions += 1;
+                self.motion = motion;
+                app.setRelativePointer(self.window_id, .off) catch return;
+            },
+            .close_requested => |id| {
+                app.closeWindow(id) catch return;
+                app.quit();
+            },
+            else => {},
+        }
+    }
+};
+
+test "relative pointer locks, reports motion, and releases" {
+    if (builtin.os.tag != .linux) return;
+
+    const probe = std.c.dlopen(
+        "libwayland-client.so.0",
+        .{ .LAZY = true },
+    ) orelse return error.SkipZigTest;
+    _ = std.c.dlclose(probe);
+
+    var pair: [2]i32 = .{ -1, -1 };
+    const sock_type: u32 = std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC;
+    const rc = std.os.linux.socketpair(
+        std.os.linux.AF.UNIX,
+        sock_type,
+        0,
+        &pair,
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+
+    var server: PointerMock = .{ .fd = -1 };
+    const server_thread = try std.Thread.spawn(.{}, mockRelativeThread, .{
+        pair[0],
+        &server,
+    });
+
+    var app = try App.initWaylandFd(std.testing.allocator, pair[1]);
+    defer app.deinit();
+
+    const win_id = try app.createWindow(.{
+        .title = "relative",
+        .app_id = "dev.kumiki.test",
+        .width = 800,
+        .height = 600,
+    });
+    try app.requestFrame(win_id);
+
+    var handler: RelativeHandler = .{ .window_id = win_id };
+    try app.run(&handler);
+    server_thread.join();
+
+    try std.testing.expectEqual(@as(usize, 1), handler.motions);
+    const motion = handler.motion orelse return error.TestUnexpectedResult;
+    try std.testing.expect(motion.window.eql(win_id));
+    try std.testing.expectEqual(@as(f64, 1.5), motion.delta.x);
+    try std.testing.expectEqual(@as(f64, -2.25), motion.delta.y);
+    try std.testing.expectEqual(@as(f64, 3.0), motion.unaccelerated.x);
+    try std.testing.expectEqual(@as(f64, -4.5), motion.unaccelerated.y);
+    try std.testing.expectEqual((@as(u64, 1) << 32) | 5, motion.time_us);
+
+    // lock_pointer(surface, pointer, no region, persistent lifetime).
+    try std.testing.expectEqual(server.surface_id, server.lock_args[0]);
+    try std.testing.expectEqual(server.pointer_id, server.lock_args[1]);
+    try std.testing.expectEqual(@as(u32, 0), server.lock_args[2]);
+    try std.testing.expectEqual(@as(u32, 2), server.lock_args[3]);
+
+    // Hidden with the enter serial while locked, shown again on release.
+    try std.testing.expectEqual(@as(u32, 30), server.hidden_cursor_serial);
+    try std.testing.expectEqual(@as(u32, 2), server.cursor_shape_sets);
+    try std.testing.expect(server.relative_destroyed);
+    try std.testing.expect(server.locked_destroyed);
 }
