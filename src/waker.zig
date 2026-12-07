@@ -21,8 +21,6 @@ pub const WakePipe = struct {
     fd: i32,
 
     pub fn init() Error!WakePipe {
-        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
-
         const flags = std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK;
         const rc = std.os.linux.eventfd(0, flags);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.SystemResources;

@@ -44,8 +44,6 @@ pub const FallbackCursor = struct {
         compositor: *WlProxy,
         shm: *WlProxy,
     ) InitError!FallbackCursor {
-        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
-
         const handle = std.c.dlopen(
             "libwayland-cursor.so.0",
             .{ .LAZY = true },

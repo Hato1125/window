@@ -1,16 +1,16 @@
 const std = @import("std");
 
+const root = @import("root.zig");
+const Window = root.Window;
+
 pub const Error = error{
     ConnectionFailed,
-    InvalidWindow,
     LibraryNotFound,
     MissingGlobal,
-    MissingInputSerial,
     OutOfMemory,
     ProtocolError,
     SymbolNotFound,
     SystemResources,
-    UnsupportedPlatform,
 };
 
 pub const WindowId = packed struct(u64) {
@@ -159,12 +159,12 @@ pub const NativeHandle = union(enum) {
 };
 
 pub const MaximizedChanged = struct {
-    window: WindowId,
+    window: Window,
     maximized: bool,
 };
 
 pub const MetricsChanged = struct {
-    window: WindowId,
+    window: Window,
     metrics: Metrics,
 };
 
@@ -343,7 +343,7 @@ pub const KeyState = enum {
 };
 
 pub const KeyEvent = struct {
-    window: WindowId,
+    window: Window,
     physical: PhysicalKey,
     logical: LogicalKey,
     state: KeyState,
@@ -352,7 +352,7 @@ pub const KeyEvent = struct {
 };
 
 pub const FocusChanged = struct {
-    window: WindowId,
+    window: Window,
     focused: bool,
 };
 
@@ -391,12 +391,12 @@ pub const PreeditCursor = struct {
 };
 
 pub const TextCommitEvent = struct {
-    window: WindowId,
+    window: Window,
     text: []const u8,
 };
 
 pub const TextPreeditEvent = struct {
-    window: WindowId,
+    window: Window,
     text: []const u8,
     cursor: ?PreeditCursor = null,
 };
@@ -408,7 +408,7 @@ pub const PointerSample = struct {
 };
 
 pub const PointerEvent = struct {
-    window: WindowId,
+    window: Window,
     position: Point,
     /// Every position since the last delivery, oldest first and ending at
     /// `position`. Empty unless the window keeps pointer history. Valid only
@@ -417,7 +417,7 @@ pub const PointerEvent = struct {
 };
 
 pub const RelativeMotion = struct {
-    window: WindowId,
+    window: Window,
     /// Movement with the compositor's pointer acceleration applied.
     delta: Point,
     /// Movement as the device reported it.
@@ -435,7 +435,7 @@ pub const RelativePointer = enum {
 };
 
 pub const PointerButtonEvent = struct {
-    window: WindowId,
+    window: Window,
     position: Point,
     button: PointerButton,
     state: ButtonState,
@@ -443,7 +443,7 @@ pub const PointerButtonEvent = struct {
 };
 
 pub const PointerWheelEvent = struct {
-    window: WindowId,
+    window: Window,
     position: Point,
     delta_x: f64,
     delta_y: f64,
@@ -451,15 +451,15 @@ pub const PointerWheelEvent = struct {
 };
 
 pub const Event = union(enum) {
-    close_requested: WindowId,
+    close_requested: Window,
     focus_changed: FocusChanged,
-    frame: WindowId,
+    frame: Window,
     key: KeyEvent,
     maximized_changed: MaximizedChanged,
     metrics_changed: MetricsChanged,
     pointer_button: PointerButtonEvent,
     pointer_entered: PointerEvent,
-    pointer_left: WindowId,
+    pointer_left: Window,
     /// Arrives at most about once per display refresh with the latest
     /// position. A held move is delivered before the window's next frame and
     /// before its next pointer or key event.
@@ -472,17 +472,17 @@ pub const Event = union(enum) {
     text_preedit: TextPreeditEvent,
     wake: void,
 
-    pub fn windowId(self: Event) ?WindowId {
+    pub fn window(self: Event) ?Window {
         return switch (self) {
-            .close_requested => |id| id,
+            .close_requested => |win| win,
             .focus_changed => |changed| changed.window,
-            .frame => |id| id,
+            .frame => |win| win,
             .key => |ev| ev.window,
             .maximized_changed => |changed| changed.window,
             .metrics_changed => |changed| changed.window,
             .pointer_button => |ev| ev.window,
             .pointer_entered => |ev| ev.window,
-            .pointer_left => |id| id,
+            .pointer_left => |win| win,
             .pointer_moved => |ev| ev.window,
             .pointer_relative => |ev| ev.window,
             .pointer_wheel => |ev| ev.window,

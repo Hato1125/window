@@ -25,6 +25,12 @@ pub fn SlotMap(Value: type) type {
             allocator: std.mem.Allocator,
             value: Value,
         ) std.mem.Allocator.Error!WindowId {
+            // Room for every index lets remove never fail.
+            try self.free_indices.ensureTotalCapacity(
+                allocator,
+                self.slots.items.len + 1,
+            );
+
             if (self.free_indices.pop()) |index| {
                 const slot = &self.slots.items[index];
                 slot.value = value;
@@ -62,18 +68,14 @@ pub fn SlotMap(Value: type) type {
             return self.get(id) != null;
         }
 
-        pub fn remove(
-            self: *Self,
-            allocator: std.mem.Allocator,
-            id: WindowId,
-        ) std.mem.Allocator.Error!?Value {
+        pub fn remove(self: *Self, id: WindowId) ?Value {
             if (id.index >= self.slots.items.len) return null;
 
             const slot = &self.slots.items[id.index];
             if (slot.generation != id.generation) return null;
 
             const removed = slot.value orelse return null;
-            try self.free_indices.append(allocator, id.index);
+            self.free_indices.appendAssumeCapacity(id.index);
             slot.value = null;
             slot.generation +%= 1;
             if (slot.generation == 0) slot.generation = 1;
@@ -92,7 +94,7 @@ test "slot map rejects stale generation after removal" {
     try std.testing.expect(map.contains(first));
     try std.testing.expectEqual(@as(u32, 10), map.get(first).?.*);
 
-    const removed = try map.remove(allocator, first);
+    const removed = map.remove(first);
     try std.testing.expectEqual(@as(?u32, 10), removed);
     try std.testing.expect(!map.contains(first));
 

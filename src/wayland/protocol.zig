@@ -733,8 +733,6 @@ pub const Client = struct {
     proxyGetVersion: *const fn (*WlProxy) callconv(.c) u32,
 
     pub fn load(allocator: std.mem.Allocator) Error!Client {
-        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
-
         const handle = std.c.dlopen(
             "libwayland-client.so.0",
             .{ .LAZY = true },

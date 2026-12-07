@@ -17,11 +17,11 @@ const PointerWheelEvent = root.PointerWheelEvent;
 const PreeditCursor = root.PreeditCursor;
 const Waker = root.Waker;
 const WheelUnit = root.WheelUnit;
-const WindowId = root.WindowId;
+const Window = root.Window;
 const protocol = @import("protocol.zig");
 
 const TestHandler = struct {
-    window_id: WindowId,
+    window: Window,
     waker: Waker,
     metrics_history: [4]Metrics = @splat(.{
         .logical_size = .{
@@ -48,46 +48,14 @@ const TestHandler = struct {
         .x = 0.0,
         .y = 0.0,
     },
-    button_events: [4]PointerButtonEvent = @splat(.{
-        .window = .{
-            .index = 0,
-            .generation = 0,
-        },
-        .position = .{
-            .x = 0.0,
-            .y = 0.0,
-        },
-        .button = .other,
-        .state = .released,
-    }),
+    button_events: [4]PointerButtonEvent = undefined,
     button_count: usize = 0,
-    wheel_events: [4]PointerWheelEvent = @splat(.{
-        .window = .{
-            .index = 0,
-            .generation = 0,
-        },
-        .position = .{
-            .x = 0.0,
-            .y = 0.0,
-        },
-        .delta_x = 0.0,
-        .delta_y = 0.0,
-        .unit = .pixels,
-    }),
+    wheel_events: [4]PointerWheelEvent = undefined,
     wheel_count: usize = 0,
     leave_count: usize = 0,
     focus_gained: usize = 0,
     focus_lost: usize = 0,
-    key_events: [8]KeyEvent = @splat(.{
-        .window = .{
-            .index = 0,
-            .generation = 0,
-        },
-        .physical = .unidentified,
-        .logical = .{ .named = .unidentified },
-        .state = .released,
-        .modifiers = .{},
-    }),
+    key_events: [8]KeyEvent = undefined,
     key_count: usize = 0,
     repeat_count: usize = 0,
     preedit_buf: [64]u8 = @splat(0),
@@ -108,22 +76,22 @@ const TestHandler = struct {
 
     pub fn onEvent(self: *TestHandler, app: *App, event: Event) void {
         switch (event) {
-            .close_requested => |win_id| {
-                if (!win_id.eql(self.window_id)) return;
+            .close_requested => |win| {
+                if (!win.eql(self.window)) return;
                 self.close_count += 1;
-                self.maximized_at_close = app.isMaximized(win_id) catch true;
-                app.closeWindow(win_id) catch return;
+                self.maximized_at_close = win.isMaximized();
+                win.close();
                 app.quit();
             },
             .focus_changed => |changed| {
-                if (!changed.window.eql(self.window_id)) return;
+                if (!changed.window.eql(self.window)) return;
                 if (changed.focused)
                     self.focus_gained += 1
                 else
                     self.focus_lost += 1;
             },
-            .frame => |win_id| {
-                if (!win_id.eql(self.window_id)) return;
+            .frame => |win| {
+                if (!win.eql(self.window)) return;
                 self.frame_count += 1;
                 if (!self.spawned_waker) {
                     self.spawned_waker = true;
@@ -136,7 +104,7 @@ const TestHandler = struct {
                 }
             },
             .key => |ev| {
-                if (!ev.window.eql(self.window_id)) return;
+                if (!ev.window.eql(self.window)) return;
                 if (ev.state == .repeated) self.repeat_count += 1;
                 if (self.key_count < self.key_events.len) {
                     self.key_events[self.key_count] = ev;
@@ -144,49 +112,49 @@ const TestHandler = struct {
                 }
             },
             .metrics_changed => |changed| {
-                if (!changed.window.eql(self.window_id)) return;
+                if (!changed.window.eql(self.window)) return;
                 if (self.metrics_count < self.metrics_history.len) {
                     self.metrics_history[self.metrics_count] = changed.metrics;
                     self.metrics_count += 1;
                 }
             },
             .maximized_changed => |changed| {
-                if (!changed.window.eql(self.window_id)) return;
+                if (!changed.window.eql(self.window)) return;
                 self.maximized_change_count += 1;
                 if (!changed.maximized or self.seen_maximized) return;
 
                 self.seen_maximized = true;
-                app.unmaximize(self.window_id) catch return;
-                app.minimize(self.window_id) catch return;
+                self.window.unmaximize();
+                self.window.minimize();
             },
             .pointer_button => |ev| {
-                if (!ev.window.eql(self.window_id)) return;
+                if (!ev.window.eql(self.window)) return;
                 if (self.button_count < self.button_events.len) {
                     self.button_events[self.button_count] = ev;
                     self.button_count += 1;
                 }
                 if (ev.state == .pressed and self.button_count == 1) {
-                    app.startMove(self.window_id) catch return;
-                    app.startResize(self.window_id, .bottom_right) catch return;
-                    app.maximize(self.window_id) catch return;
+                    self.window.startMove();
+                    self.window.startResize(.bottom_right);
+                    self.window.maximize();
                 }
             },
             .pointer_entered => |ev| {
-                if (!ev.window.eql(self.window_id)) return;
+                if (!ev.window.eql(self.window)) return;
                 self.enter_count += 1;
                 self.enter_pos = ev.position;
             },
-            .pointer_left => |win_id| {
-                if (!win_id.eql(self.window_id)) return;
+            .pointer_left => |win| {
+                if (!win.eql(self.window)) return;
                 self.leave_count += 1;
             },
             .pointer_moved => |ev| {
-                if (!ev.window.eql(self.window_id)) return;
+                if (!ev.window.eql(self.window)) return;
                 self.move_count += 1;
                 self.last_move_pos = ev.position;
             },
             .pointer_wheel => |ev| {
-                if (!ev.window.eql(self.window_id)) return;
+                if (!ev.window.eql(self.window)) return;
                 if (self.wheel_count < self.wheel_events.len) {
                     self.wheel_events[self.wheel_count] = ev;
                     self.wheel_count += 1;
@@ -194,7 +162,7 @@ const TestHandler = struct {
             },
             .pointer_relative, .quit_requested => {},
             .text_committed => |ev| {
-                if (!ev.window.eql(self.window_id)) return;
+                if (!ev.window.eql(self.window)) return;
                 self.commit_count += 1;
                 if (std.mem.eql(u8, ev.text, "A"))
                     self.direct_commit_seen = true;
@@ -203,17 +171,17 @@ const TestHandler = struct {
                     self.cleared_before_ime_commit = self.preedit_cleared;
                     @memcpy(self.commit_buf[0..ev.text.len], ev.text);
                     self.commit_len = ev.text.len;
-                    app.setCursorRect(self.window_id, .{
+                    self.window.setCursorRect(.{
                         .x = 120.0,
                         .y = 90.0,
                         .width = 2.0,
                         .height = 20.0,
-                    }) catch return;
-                    app.endTextInput(self.window_id) catch return;
+                    });
+                    self.window.endTextInput();
                 }
             },
             .text_preedit => |ev| {
-                if (!ev.window.eql(self.window_id)) return;
+                if (!ev.window.eql(self.window)) return;
                 self.preedit_count += 1;
                 if (ev.text.len > 0 and ev.text.len <= self.preedit_buf.len) {
                     @memcpy(self.preedit_buf[0..ev.text.len], ev.text);
@@ -818,28 +786,28 @@ test "wayland lifecycle over socketpair" {
     );
     defer server_thread.join();
 
-    var app = try App.initWaylandFd(std.testing.allocator, pair[1]);
+    var app = try App.initWithFd(std.testing.allocator, pair[1]);
     defer app.deinit();
 
-    const win_id = try app.createWindow(.{
+    const win = try app.createWindow(.{
         .title = "kumiki-test",
         .app_id = "dev.kumiki.test",
         .width = 640,
         .height = 480,
     });
-    try app.beginTextInput(win_id, .{
+    win.beginTextInput(.{
         .purpose = .normal,
         .multiline = true,
         .completion = true,
         .auto_capitalization = .sentences,
     });
-    try app.setCursorRect(win_id, .{
+    win.setCursorRect(.{
         .x = 42.4,
         .y = 88.6,
         .width = 2.0,
         .height = 18.0,
     });
-    const native = try app.nativeHandle(win_id);
+    const native = win.nativeHandle();
     switch (native) {
         .wayland => |wl| {
             try std.testing.expect(@intFromPtr(wl.display) != 0);
@@ -848,10 +816,10 @@ test "wayland lifecycle over socketpair" {
         .macos, .windows => unreachable,
     }
 
-    try app.requestFrame(win_id);
+    win.requestFrame();
 
     var handler: TestHandler = .{
-        .window_id = win_id,
+        .window = win,
         .waker = app.waker(),
     };
     try app.run(&handler);
@@ -1027,16 +995,7 @@ test "wayland lifecycle over socketpair" {
         @as(u32, 1),
         server_result.minimize_count.load(.acquire),
     );
-    try std.testing.expectError(error.InvalidWindow, app.metrics(win_id));
-    try std.testing.expectError(error.InvalidWindow, app.startMove(win_id));
-    try std.testing.expectError(
-        error.InvalidWindow,
-        app.startResize(win_id, .bottom_right),
-    );
-    try std.testing.expectError(error.InvalidWindow, app.maximize(win_id));
-    try std.testing.expectError(error.InvalidWindow, app.unmaximize(win_id));
-    try std.testing.expectError(error.InvalidWindow, app.isMaximized(win_id));
-    try std.testing.expectError(error.InvalidWindow, app.minimize(win_id));
+    try std.testing.expect(!app.state.windows.contains(win.id));
 }
 
 const MultiTracked = struct {
@@ -1318,8 +1277,8 @@ fn delayedWake(waker: Waker) void {
 }
 
 const MultiHandler = struct {
-    win1: WindowId,
-    win2: ?WindowId = null,
+    win1: Window,
+    win2: ?Window = null,
     waker: Waker,
     win1_closed: bool = false,
     win2_closed: bool = false,
@@ -1352,13 +1311,13 @@ const MultiHandler = struct {
     distinct_surfaces: bool = false,
     wake_with_zero_windows: bool = false,
 
-    fn isWin2(self: *const MultiHandler, id: WindowId) bool {
-        return if (self.win2) |w2| id.eql(w2) else false;
+    fn isWin2(self: *const MultiHandler, win: Window) bool {
+        return if (self.win2) |w2| win.eql(w2) else false;
     }
 
     pub fn onEvent(self: *MultiHandler, app: *App, event: Event) void {
-        if (event.windowId()) |id| {
-            if (self.win1_closed and id.eql(self.win1)) {
+        if (event.window()) |win| {
+            if (self.win1_closed and win.eql(self.win1)) {
                 self.win1_events_after_close += 1;
                 return;
             }
@@ -1376,10 +1335,10 @@ const MultiHandler = struct {
                             .height = 300,
                         }) catch return;
                         self.win2 = second;
-                        app.requestFrame(second) catch return;
+                        second.requestFrame();
 
-                        const h1 = app.nativeHandle(self.win1) catch return;
-                        const h2 = app.nativeHandle(second) catch return;
+                        const h1 = self.win1.nativeHandle();
+                        const h2 = second.nativeHandle();
                         self.distinct_surfaces = switch (h1) {
                             .wayland => |w1| switch (h2) {
                                 .wayland => |w2| w1.surface != w2.surface,
@@ -1392,10 +1351,10 @@ const MultiHandler = struct {
                     self.win2_metrics = changed.metrics;
                 }
             },
-            .frame => |id| {
-                if (id.eql(self.win1))
+            .frame => |win| {
+                if (win.eql(self.win1))
                     self.win1_frames += 1
-                else if (self.isWin2(id))
+                else if (self.isWin2(win))
                     self.win2_frames += 1;
             },
             .pointer_entered => |ev| {
@@ -1404,10 +1363,10 @@ const MultiHandler = struct {
                 else if (self.isWin2(ev.window))
                     self.win2_pointer_pos = ev.position;
             },
-            .pointer_left => |id| {
-                if (id.eql(self.win1))
+            .pointer_left => |win| {
+                if (win.eql(self.win1))
                     self.win1_pointer_left += 1
-                else if (self.isWin2(id))
+                else if (self.isWin2(win))
                     self.win2_pointer_left += 1;
             },
             .focus_changed => |changed| {
@@ -1446,13 +1405,13 @@ const MultiHandler = struct {
                 else if (self.isWin2(ev.window))
                     self.win2_preedits += 1;
             },
-            .close_requested => |id| {
-                if (id.eql(self.win1)) {
+            .close_requested => |win| {
+                if (win.eql(self.win1)) {
                     self.win1_closed = true;
-                    app.closeWindow(id) catch return;
-                } else if (self.isWin2(id)) {
+                    win.close();
+                } else if (self.isWin2(win)) {
                     self.win2_closed = true;
-                    app.closeWindow(id) catch return;
+                    win.close();
                     const thread = std.Thread.spawn(
                         .{},
                         delayedWake,
@@ -1500,7 +1459,7 @@ test "multi-window routing, dynamic creation/closing, and zero-window run" {
     );
     defer server_thread.join();
 
-    var app = try App.initWaylandFd(std.testing.allocator, pair[1]);
+    var app = try App.initWithFd(std.testing.allocator, pair[1]);
     defer app.deinit();
 
     const win1 = try app.createWindow(.{
@@ -1509,8 +1468,8 @@ test "multi-window routing, dynamic creation/closing, and zero-window run" {
         .width = 640,
         .height = 480,
     });
-    try app.beginTextInput(win1, .{ .purpose = .normal });
-    try app.requestFrame(win1);
+    win1.beginTextInput(.{ .purpose = .normal });
+    win1.requestFrame();
 
     var handler: MultiHandler = .{
         .win1 = win1,
@@ -1562,9 +1521,8 @@ test "multi-window routing, dynamic creation/closing, and zero-window run" {
 
     try std.testing.expectEqual(@as(usize, 0), handler.win1_events_after_close);
     try std.testing.expect(handler.wake_with_zero_windows);
-    try std.testing.expectError(error.InvalidWindow, app.metrics(win1));
-    try std.testing.expectError(error.InvalidWindow, app.metrics(win2));
-    try std.testing.expectError(error.InvalidWindow, app.closeWindow(win1));
+    try std.testing.expect(!app.state.windows.contains(win1.id));
+    try std.testing.expect(!app.state.windows.contains(win2.id));
 }
 
 // Global names the pointer mocks advertise.
@@ -1894,7 +1852,7 @@ fn testNowNs() i128 {
 }
 
 const ThrottleHandler = struct {
-    window_id: WindowId,
+    window: Window,
     deliveries: [16]Delivery = undefined,
     count: usize = 0,
     frames: usize = 0,
@@ -1926,7 +1884,7 @@ const ThrottleHandler = struct {
                     .at_ns = testNowNs(),
                 });
                 if (self.frames > 1) return;
-                app.requestFrame(self.window_id) catch return;
+                self.window.requestFrame();
             },
             .pointer_entered => |entered| self.record(.{
                 .kind = .entered,
@@ -1947,8 +1905,8 @@ const ThrottleHandler = struct {
                 .x = pressed.position.x,
                 .at_ns = testNowNs(),
             }),
-            .close_requested => |id| {
-                app.closeWindow(id) catch return;
+            .close_requested => |win| {
+                win.close();
                 app.quit();
             },
             else => {},
@@ -1993,24 +1951,22 @@ test "pointer moves are held to the output refresh and flushed in order" {
     );
     defer server_thread.join();
 
-    var app = try App.initWaylandFd(std.testing.allocator, pair[1]);
+    var app = try App.initWithFd(std.testing.allocator, pair[1]);
     defer app.deinit();
 
-    const win_id = try app.createWindow(.{
+    const win = try app.createWindow(.{
         .title = "throttle",
         .app_id = "dev.kumiki.test",
         .width = 800,
         .height = 600,
     });
-    try app.setPointerHistory(win_id, true);
-    try std.testing.expectError(
-        error.MissingGlobal,
-        app.setRelativePointer(win_id, .on),
-    );
-    try app.setRelativePointer(win_id, .off);
-    try app.requestFrame(win_id);
+    win.setPointerHistory(true);
+    win.setRelativePointer(.on);
+    try std.testing.expect(app.state.relative_pointer == null);
+    win.setRelativePointer(.off);
+    win.requestFrame();
 
-    var handler: ThrottleHandler = .{ .window_id = win_id };
+    var handler: ThrottleHandler = .{ .window = win };
     try app.run(&handler);
 
     const got = handler.deliveries[0..handler.count];
@@ -2089,23 +2045,20 @@ fn mockRelativeThread(server_fd: i32, result: *PointerMock) void {
 }
 
 const RelativeHandler = struct {
-    window_id: WindowId,
+    window: Window,
     motions: usize = 0,
     motion: ?root.RelativeMotion = null,
 
     pub fn onEvent(self: *RelativeHandler, app: *App, event: Event) void {
         switch (event) {
-            .pointer_entered => {
-                const id = self.window_id;
-                app.setRelativePointer(id, .locked) catch return;
-            },
+            .pointer_entered => self.window.setRelativePointer(.locked),
             .pointer_relative => |motion| {
                 self.motions += 1;
                 self.motion = motion;
-                app.setRelativePointer(self.window_id, .off) catch return;
+                self.window.setRelativePointer(.off);
             },
-            .close_requested => |id| {
-                app.closeWindow(id) catch return;
+            .close_requested => |win| {
+                win.close();
                 app.quit();
             },
             else => {},
@@ -2138,24 +2091,24 @@ test "relative pointer locks, reports motion, and releases" {
         &server,
     });
 
-    var app = try App.initWaylandFd(std.testing.allocator, pair[1]);
+    var app = try App.initWithFd(std.testing.allocator, pair[1]);
     defer app.deinit();
 
-    const win_id = try app.createWindow(.{
+    const win = try app.createWindow(.{
         .title = "relative",
         .app_id = "dev.kumiki.test",
         .width = 800,
         .height = 600,
     });
-    try app.requestFrame(win_id);
+    win.requestFrame();
 
-    var handler: RelativeHandler = .{ .window_id = win_id };
+    var handler: RelativeHandler = .{ .window = win };
     try app.run(&handler);
     server_thread.join();
 
     try std.testing.expectEqual(@as(usize, 1), handler.motions);
     const motion = handler.motion orelse return error.TestUnexpectedResult;
-    try std.testing.expect(motion.window.eql(win_id));
+    try std.testing.expect(motion.window.eql(win));
     try std.testing.expectEqual(@as(f64, 1.5), motion.delta.x);
     try std.testing.expectEqual(@as(f64, -2.25), motion.delta.y);
     try std.testing.expectEqual(@as(f64, 3.0), motion.unaccelerated.x);

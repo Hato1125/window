@@ -93,6 +93,10 @@ const WindowEntry = struct {
     locked_pointer: ?*WlProxy = null,
     pointer_locked: bool = false,
 
+    fn window(self: *const WindowEntry) Window {
+        return self.state.window(self.id);
+    }
+
     fn refreshIntervalNs(self: *const WindowEntry) i128 {
         var fastest_mhz: u32 = 0;
         for (self.entered_outputs.items) |output_proxy| {
@@ -133,7 +137,7 @@ const WindowEntry = struct {
 
         return .{
             .pointer_moved = .{
-                .window = self.id,
+                .window = self.window(),
                 .position = self.moves.position,
                 .samples = samples,
             },
@@ -234,7 +238,7 @@ const WindowEntry = struct {
         self.applySurfaceScaleState();
         self.state.enqueueEvent(.{
             .metrics_changed = .{
-                .window = self.id,
+                .window = self.window(),
                 .metrics = next,
             },
         });
@@ -415,6 +419,13 @@ const State = struct {
     allocation_failed: bool = false,
     should_quit: bool = false,
 
+    fn window(self: *State, id: WindowId) Window {
+        return .{
+            .state = self,
+            .id = id,
+        };
+    }
+
     fn freeEventMemory(self: *State, event: Event) void {
         switch (event) {
             .pointer_moved => |ev| {
@@ -447,7 +458,7 @@ const State = struct {
         self.text_input_has_preedit = false;
         self.enqueueEvent(.{
             .text_preedit = .{
-                .window = win_id,
+                .window = self.window(win_id),
                 .text = "",
                 .cursor = null,
             },
@@ -472,7 +483,7 @@ const State = struct {
         };
         self.enqueueEvent(.{
             .text_committed = .{
-                .window = win_id,
+                .window = self.window(win_id),
                 .text = owned,
             },
         });
@@ -568,7 +579,7 @@ const State = struct {
 
         self.enqueueEvent(.{
             .key = .{
-                .window = repeat.window,
+                .window = self.window(repeat.window),
                 .physical = repeat.physical,
                 .logical = logical,
                 .state = .repeated,
@@ -615,7 +626,7 @@ const State = struct {
 
         self.enqueueEvent(.{
             .pointer_wheel = .{
-                .window = win_id,
+                .window = self.window(win_id),
                 .position = self.pointer_position,
                 .delta_x = delta_x,
                 .delta_y = delta_y,
@@ -625,12 +636,10 @@ const State = struct {
     }
 };
 
-pub const Backend = struct {
+pub const App = struct {
     state: *State,
 
-    pub fn init(allocator: std.mem.Allocator) Error!Backend {
-        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
-
+    pub fn init(allocator: std.mem.Allocator) Error!App {
         var client = try Client.load(allocator);
         errdefer client.unload(allocator);
 
@@ -641,9 +650,7 @@ pub const Backend = struct {
         return finishInit(allocator, client, display);
     }
 
-    pub fn initWithFd(allocator: std.mem.Allocator, fd: c_int) Error!Backend {
-        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
-
+    pub fn initWithFd(allocator: std.mem.Allocator, fd: c_int) Error!App {
         var client = try Client.load(allocator);
         errdefer client.unload(allocator);
 
@@ -658,7 +665,7 @@ pub const Backend = struct {
         allocator: std.mem.Allocator,
         client: Client,
         display: *WlDisplay,
-    ) Error!Backend {
+    ) Error!App {
         var wake_pipe = try WakePipe.init();
         errdefer wake_pipe.deinit();
 
@@ -703,7 +710,7 @@ pub const Backend = struct {
         return .{ .state = state };
     }
 
-    pub fn deinit(self: *Backend) void {
+    pub fn deinit(self: *App) void {
         const state = self.state;
         const allocator = state.allocator;
 
@@ -728,18 +735,15 @@ pub const Backend = struct {
         allocator.destroy(state);
     }
 
-    pub fn waker(self: *const Backend) Waker {
+    pub fn waker(self: *const App) Waker {
         return self.state.wake_pipe.waker();
     }
 
-    pub fn quit(self: *Backend) void {
+    pub fn quit(self: *App) void {
         self.state.should_quit = true;
     }
 
-    pub fn createWindow(
-        self: *Backend,
-        config: WindowConfig,
-    ) Error!WindowId {
+    pub fn createWindow(self: *App, config: WindowConfig) Error!Window {
         const state = self.state;
         const allocator = state.allocator;
         const client = &state.client;
@@ -891,273 +895,10 @@ pub const Backend = struct {
         client.marshal(surface, protocol.wl_surface_commit, null);
         _ = client.displayFlush(state.display);
 
-        return id;
+        return state.window(id);
     }
 
-    pub fn closeWindow(self: *Backend, id: WindowId) Error!void {
-        const state = self.state;
-        const entry = (try state.windows.remove(state.allocator, id)) orelse
-            return error.InvalidWindow;
-
-        if (state.pointer_window) |focused| {
-            if (focused.eql(id)) {
-                state.pointer_window = null;
-                state.pending_wheel.reset();
-            }
-        }
-        if (state.keyboard_window) |focused| {
-            if (focused.eql(id)) {
-                state.keyboard_window = null;
-                state.active_repeat = null;
-            }
-        }
-        if (state.last_input_window) |src| {
-            if (src.eql(id)) {
-                state.last_input_window = null;
-                state.last_input_serial = null;
-            }
-        }
-        if (state.text_input_window) |focused| {
-            if (focused.eql(id)) {
-                if (entry.text_input_enabled) sendTextInputDisable(state);
-                state.text_input_window = null;
-                state.text_input_has_preedit = false;
-                state.pending_text_input.reset(state.allocator);
-            }
-        }
-
-        entry.destroyResources(state.allocator);
-        state.allocator.destroy(entry);
-        try syncRelativePointer(state);
-        _ = state.client.displayFlush(state.display);
-    }
-
-    pub fn setPointerHistory(
-        self: *Backend,
-        id: WindowId,
-        keep: bool,
-    ) Error!void {
-        const entry_ptr = self.state.windows.get(id) orelse
-            return error.InvalidWindow;
-        const moves = &entry_ptr.*.moves;
-
-        moves.keep_history = keep;
-        if (!keep) moves.samples.clearAndFree(self.state.allocator);
-    }
-
-    pub fn setRelativePointer(
-        self: *Backend,
-        id: WindowId,
-        mode: RelativePointer,
-    ) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-        if (mode != .off and state.relative_pointer_manager == null)
-            return error.MissingGlobal;
-        if (mode == .locked and state.pointer_constraints == null)
-            return error.MissingGlobal;
-
-        entry_ptr.*.relative_mode = mode;
-        try syncRelativePointer(state);
-        try syncPointerLock(state, entry_ptr.*);
-        _ = state.client.displayFlush(state.display);
-    }
-
-    pub fn requestFrame(self: *Backend, id: WindowId) Error!void {
-        const entry_ptr = self.state.windows.get(id) orelse
-            return error.InvalidWindow;
-        entry_ptr.*.frame_requested = true;
-    }
-
-    pub fn metrics(self: *const Backend, id: WindowId) Error!Metrics {
-        const entry_ptr = self.state.windows.get(id) orelse
-            return error.InvalidWindow;
-
-        return entry_ptr.*.metrics;
-    }
-
-    pub fn nativeHandle(
-        self: *const Backend,
-        id: WindowId,
-    ) Error!NativeHandle {
-        const entry_ptr = self.state.windows.get(id) orelse
-            return error.InvalidWindow;
-
-        return .{
-            .wayland = .{
-                .display = @ptrCast(self.state.display),
-                .surface = @ptrCast(entry_ptr.*.surface),
-            },
-        };
-    }
-
-    pub fn beginTextInput(
-        self: *Backend,
-        id: WindowId,
-        config: TextInputConfig,
-    ) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-        const entry = entry_ptr.*;
-
-        entry.text_input_enabled = true;
-        entry.text_input_config = config;
-
-        if (state.text_input_window) |focused| {
-            if (focused.eql(id)) {
-                // Enabling resets any previous IME composition state on the compositor.
-                state.clearActivePreedit(id);
-                state.pending_text_input.reset(state.allocator);
-                sendTextInputEnable(state, entry);
-                _ = state.client.displayFlush(state.display);
-            }
-        }
-    }
-
-    pub fn endTextInput(self: *Backend, id: WindowId) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-        const entry = entry_ptr.*;
-
-        const was_enabled = entry.text_input_enabled;
-        entry.text_input_enabled = false;
-        entry.cursor_rect = null;
-
-        if (state.text_input_window) |focused| {
-            if (focused.eql(id)) {
-                state.clearActivePreedit(id);
-                state.pending_text_input.reset(state.allocator);
-                if (was_enabled) {
-                    sendTextInputDisable(state);
-                    _ = state.client.displayFlush(state.display);
-                }
-            }
-        }
-    }
-
-    pub fn setCursorRect(
-        self: *Backend,
-        id: WindowId,
-        rect: Rect,
-    ) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-        const entry = entry_ptr.*;
-
-        entry.cursor_rect = rect;
-
-        if (!entry.text_input_enabled) return;
-        if (state.text_input_window) |focused| {
-            if (focused.eql(id)) {
-                sendTextInputCursorRect(state, rect);
-                sendTextInputCommit(state);
-                _ = state.client.displayFlush(state.display);
-            }
-        }
-    }
-
-    pub fn startMove(self: *Backend, id: WindowId) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-        const seat = state.seat orelse return error.MissingGlobal;
-        const serial = state.last_input_serial orelse
-            return error.MissingInputSerial;
-        const src = state.last_input_window orelse
-            return error.MissingInputSerial;
-        if (!src.eql(id)) return error.MissingInputSerial;
-
-        var args: [2]WlArgument = .{
-            .{ .object = @ptrCast(seat) },
-            .{ .uint = serial },
-        };
-        state.client.marshal(
-            entry_ptr.*.xdg_toplevel,
-            protocol.xdg_toplevel_move,
-            &args,
-        );
-        _ = state.client.displayFlush(state.display);
-    }
-
-    pub fn startResize(
-        self: *Backend,
-        id: WindowId,
-        edge: ResizeEdge,
-    ) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-        const seat = state.seat orelse return error.MissingGlobal;
-        const serial = state.last_input_serial orelse
-            return error.MissingInputSerial;
-        const src = state.last_input_window orelse
-            return error.MissingInputSerial;
-        if (!src.eql(id)) return error.MissingInputSerial;
-
-        var args: [3]WlArgument = .{
-            .{ .object = @ptrCast(seat) },
-            .{ .uint = serial },
-            .{ .uint = encodeResizeEdge(edge) },
-        };
-        state.client.marshal(
-            entry_ptr.*.xdg_toplevel,
-            protocol.xdg_toplevel_resize,
-            &args,
-        );
-        _ = state.client.displayFlush(state.display);
-    }
-
-    pub fn maximize(self: *Backend, id: WindowId) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-
-        state.client.marshal(
-            entry_ptr.*.xdg_toplevel,
-            protocol.xdg_toplevel_set_maximized,
-            null,
-        );
-        _ = state.client.displayFlush(state.display);
-    }
-
-    pub fn unmaximize(self: *Backend, id: WindowId) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-
-        state.client.marshal(
-            entry_ptr.*.xdg_toplevel,
-            protocol.xdg_toplevel_unset_maximized,
-            null,
-        );
-        _ = state.client.displayFlush(state.display);
-    }
-
-    pub fn isMaximized(self: *const Backend, id: WindowId) Error!bool {
-        const entry_ptr = self.state.windows.get(id) orelse
-            return error.InvalidWindow;
-
-        return entry_ptr.*.maximized;
-    }
-
-    pub fn minimize(self: *Backend, id: WindowId) Error!void {
-        const state = self.state;
-        const entry_ptr = state.windows.get(id) orelse
-            return error.InvalidWindow;
-
-        state.client.marshal(
-            entry_ptr.*.xdg_toplevel,
-            protocol.xdg_toplevel_set_minimized,
-            null,
-        );
-        _ = state.client.displayFlush(state.display);
-    }
-
-    pub fn run(self: *Backend, app_ptr: anytype, handler: anytype) Error!void {
+    pub fn run(self: *App, handler: anytype) Error!void {
         const state = self.state;
         state.should_quit = false;
 
@@ -1168,10 +909,10 @@ pub const Backend = struct {
             state.fireDueMoves();
             if (state.client.displayDispatchPending(state.display) < 0)
                 return error.ProtocolError;
-            try self.drainEvents(app_ptr, handler);
+            try self.drainEvents(handler);
             if (state.should_quit) break;
 
-            try self.deliverReadyFrames(app_ptr, handler);
+            try self.deliverReadyFrames(handler);
             if (state.should_quit) break;
 
             const flush_rc = state.client.displayFlush(state.display);
@@ -1230,15 +971,11 @@ pub const Backend = struct {
 
             state.fireDueRepeats();
             state.fireDueMoves();
-            try self.drainEvents(app_ptr, handler);
+            try self.drainEvents(handler);
         }
     }
 
-    fn drainEvents(
-        self: *Backend,
-        app_ptr: anytype,
-        handler: anytype,
-    ) Error!void {
+    fn drainEvents(self: *App, handler: anytype) Error!void {
         const state = self.state;
         if (state.allocation_failed) return error.OutOfMemory;
 
@@ -1247,16 +984,16 @@ pub const Backend = struct {
             if (state.should_quit) break;
 
             const event = state.pending_events.items[cursor];
-            if (event.windowId()) |win_id|
-                if (!state.windows.contains(win_id)) continue;
-            handler.onEvent(app_ptr, event);
+            if (event.window()) |win|
+                if (!state.windows.contains(win.id)) continue;
+            handler.onEvent(self, event);
         }
         state.clearPendingEvents();
 
         if (state.allocation_failed) return error.OutOfMemory;
     }
 
-    fn hasReadyFrame(self: *const Backend) bool {
+    fn hasReadyFrame(self: *const App) bool {
         for (self.state.windows.slots.items) |slot| {
             if (slot.value) |entry| {
                 if (entry.configured and
@@ -1269,11 +1006,7 @@ pub const Backend = struct {
         return false;
     }
 
-    fn deliverReadyFrames(
-        self: *Backend,
-        app_ptr: anytype,
-        handler: anytype,
-    ) Error!void {
+    fn deliverReadyFrames(self: *App, handler: anytype) Error!void {
         const state = self.state;
 
         for (0..state.windows.slots.items.len) |slot_index| {
@@ -1289,7 +1022,7 @@ pub const Backend = struct {
             const win_id = entry.id;
             // The frame is drawn with the latest pointer position.
             if (entry.takeMove(monotonicNowNs())) |moved| {
-                handler.onEvent(app_ptr, moved);
+                handler.onEvent(self, moved);
                 state.freeEventMemory(moved);
                 if (state.should_quit) break;
                 if (!state.windows.contains(win_id)) continue;
@@ -1307,8 +1040,237 @@ pub const Backend = struct {
             try state.client.addDispatcher(callback, onFrameCallbackEvent, entry);
             entry.frame_callback = callback;
 
-            handler.onEvent(app_ptr, .{ .frame = win_id });
+            handler.onEvent(self, .{ .frame = entry.window() });
         }
+    }
+};
+
+pub const Window = struct {
+    state: *State,
+    id: WindowId,
+
+    pub fn eql(self: Window, other: Window) bool {
+        return self.id.eql(other.id);
+    }
+
+    pub fn close(self: Window) void {
+        const state = self.state;
+        const entry = state.windows.remove(self.id).?;
+
+        if (state.pointer_window) |focused| {
+            if (focused.eql(self.id)) {
+                state.pointer_window = null;
+                state.pending_wheel.reset();
+            }
+        }
+        if (state.keyboard_window) |focused| {
+            if (focused.eql(self.id)) {
+                state.keyboard_window = null;
+                state.active_repeat = null;
+            }
+        }
+        if (state.last_input_window) |src| {
+            if (src.eql(self.id)) {
+                state.last_input_window = null;
+                state.last_input_serial = null;
+            }
+        }
+        if (state.text_input_window) |focused| {
+            if (focused.eql(self.id)) {
+                if (entry.text_input_enabled) sendTextInputDisable(state);
+                state.text_input_window = null;
+                state.text_input_has_preedit = false;
+                state.pending_text_input.reset(state.allocator);
+            }
+        }
+
+        entry.destroyResources(state.allocator);
+        state.allocator.destroy(entry);
+        if (!wantsRelativeMotion(state)) destroyRelativePointer(state);
+        _ = state.client.displayFlush(state.display);
+    }
+
+    /// Makes `pointer_moved` carry every position since its last delivery
+    /// in `samples`, for drawing or gesture input. Off by default.
+    pub fn setPointerHistory(self: Window, keep: bool) void {
+        const moves = &self.lookup().moves;
+
+        moves.keep_history = keep;
+        if (!keep) moves.samples.clearAndFree(self.state.allocator);
+    }
+
+    /// Turns `pointer_relative` delivery on or off, optionally locking the
+    /// cursor in place, e.g. for a game camera. Does nothing when the
+    /// compositor lacks the protocol.
+    pub fn setRelativePointer(self: Window, mode: RelativePointer) void {
+        const state = self.state;
+        const entry = self.lookup();
+
+        entry.relative_mode = mode;
+        syncRelativePointer(state) catch {
+            state.allocation_failed = true;
+        };
+        syncPointerLock(state, entry) catch {
+            state.allocation_failed = true;
+        };
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn requestFrame(self: Window) void {
+        self.lookup().frame_requested = true;
+    }
+
+    pub fn metrics(self: Window) Metrics {
+        return self.lookup().metrics;
+    }
+
+    pub fn nativeHandle(self: Window) NativeHandle {
+        return .{
+            .wayland = .{
+                .display = @ptrCast(self.state.display),
+                .surface = @ptrCast(self.lookup().surface),
+            },
+        };
+    }
+
+    pub fn beginTextInput(self: Window, config: TextInputConfig) void {
+        const state = self.state;
+        const entry = self.lookup();
+
+        entry.text_input_enabled = true;
+        entry.text_input_config = config;
+
+        if (state.text_input_window) |focused| {
+            if (focused.eql(self.id)) {
+                // Enabling resets any previous IME composition state on the compositor.
+                state.clearActivePreedit(self.id);
+                state.pending_text_input.reset(state.allocator);
+                sendTextInputEnable(state, entry);
+                _ = state.client.displayFlush(state.display);
+            }
+        }
+    }
+
+    pub fn endTextInput(self: Window) void {
+        const state = self.state;
+        const entry = self.lookup();
+
+        const was_enabled = entry.text_input_enabled;
+        entry.text_input_enabled = false;
+        entry.cursor_rect = null;
+
+        if (state.text_input_window) |focused| {
+            if (focused.eql(self.id)) {
+                state.clearActivePreedit(self.id);
+                state.pending_text_input.reset(state.allocator);
+                if (was_enabled) {
+                    sendTextInputDisable(state);
+                    _ = state.client.displayFlush(state.display);
+                }
+            }
+        }
+    }
+
+    pub fn setCursorRect(self: Window, rect: Rect) void {
+        const state = self.state;
+        const entry = self.lookup();
+
+        entry.cursor_rect = rect;
+
+        if (!entry.text_input_enabled) return;
+        if (state.text_input_window) |focused| {
+            if (focused.eql(self.id)) {
+                sendTextInputCursorRect(state, rect);
+                sendTextInputCommit(state);
+                _ = state.client.displayFlush(state.display);
+            }
+        }
+    }
+
+    /// Lets the user drag the window. Does nothing unless called while
+    /// handling a press in this window.
+    pub fn startMove(self: Window) void {
+        const state = self.state;
+        const entry = self.lookup();
+        const seat = state.seat orelse return;
+        const serial = state.last_input_serial orelse return;
+        const src = state.last_input_window orelse return;
+        if (!src.eql(self.id)) return;
+
+        var args: [2]WlArgument = .{
+            .{ .object = @ptrCast(seat) },
+            .{ .uint = serial },
+        };
+        state.client.marshal(
+            entry.xdg_toplevel,
+            protocol.xdg_toplevel_move,
+            &args,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    /// Lets the user resize the window from `edge`. Does nothing unless
+    /// called while handling a press in this window.
+    pub fn startResize(self: Window, edge: ResizeEdge) void {
+        const state = self.state;
+        const entry = self.lookup();
+        const seat = state.seat orelse return;
+        const serial = state.last_input_serial orelse return;
+        const src = state.last_input_window orelse return;
+        if (!src.eql(self.id)) return;
+
+        var args: [3]WlArgument = .{
+            .{ .object = @ptrCast(seat) },
+            .{ .uint = serial },
+            .{ .uint = encodeResizeEdge(edge) },
+        };
+        state.client.marshal(
+            entry.xdg_toplevel,
+            protocol.xdg_toplevel_resize,
+            &args,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn maximize(self: Window) void {
+        const state = self.state;
+
+        state.client.marshal(
+            self.lookup().xdg_toplevel,
+            protocol.xdg_toplevel_set_maximized,
+            null,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn unmaximize(self: Window) void {
+        const state = self.state;
+
+        state.client.marshal(
+            self.lookup().xdg_toplevel,
+            protocol.xdg_toplevel_unset_maximized,
+            null,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    pub fn isMaximized(self: Window) bool {
+        return self.lookup().maximized;
+    }
+
+    pub fn minimize(self: Window) void {
+        const state = self.state;
+
+        state.client.marshal(
+            self.lookup().xdg_toplevel,
+            protocol.xdg_toplevel_set_minimized,
+            null,
+        );
+        _ = state.client.displayFlush(state.display);
+    }
+
+    fn lookup(self: Window) *WindowEntry {
+        return self.state.windows.get(self.id).?.*;
     }
 };
 
@@ -1344,7 +1306,7 @@ fn releasePointer(state: *State) void {
     if (state.pointer_window) |win_id| {
         state.flushPointerMove();
         state.pointer_window = null;
-        state.enqueueEvent(.{ .pointer_left = win_id });
+        state.enqueueEvent(.{ .pointer_left = state.window(win_id) });
     }
 }
 
@@ -1478,7 +1440,7 @@ fn releaseKeyboard(state: *State) void {
         state.keyboard_window = null;
         state.enqueueEvent(.{
             .focus_changed = .{
-                .window = win_id,
+                .window = state.window(win_id),
                 .focused = false,
             },
         });
@@ -1911,7 +1873,7 @@ fn onXdgSurfaceEvent(
     if (maximized_changed) {
         entry.state.enqueueEvent(.{
             .maximized_changed = .{
-                .window = entry.id,
+                .window = entry.window(),
                 .maximized = entry.maximized,
             },
         });
@@ -1921,7 +1883,7 @@ fn onXdgSurfaceEvent(
         entry.emitted_initial_metrics = true;
         entry.state.enqueueEvent(.{
             .metrics_changed = .{
-                .window = entry.id,
+                .window = entry.window(),
                 .metrics = next,
             },
         });
@@ -1982,7 +1944,7 @@ fn onXdgToplevelEvent(
             protocol.xdg_toplevel_state_maximized,
         );
     } else if (opcode == protocol.xdg_toplevel_event_close) {
-        entry.state.enqueueEvent(.{ .close_requested = entry.id });
+        entry.state.enqueueEvent(.{ .close_requested = entry.window() });
     }
 
     return 0;
@@ -2156,7 +2118,7 @@ fn onKeyboardEvent(
             if (!prev.eql(win_id)) {
                 state.enqueueEvent(.{
                     .focus_changed = .{
-                        .window = prev,
+                        .window = state.window(prev),
                         .focused = false,
                     },
                 });
@@ -2167,12 +2129,12 @@ fn onKeyboardEvent(
         state.active_repeat = null;
         state.enqueueEvent(.{
             .focus_changed = .{
-                .window = win_id,
+                .window = state.window(win_id),
                 .focused = true,
             },
         });
     } else if (opcode == protocol.wl_keyboard_event_leave) {
-        // Destroyed surfaces arrive as null; closeWindow already cleared their focus.
+        // Destroyed surfaces arrive as null; Window.close already cleared their focus.
         const surface_obj = args[1].object orelse return 0;
         const leaving_win = state.findWindowBySurface(@ptrCast(surface_obj)) orelse return 0;
 
@@ -2182,7 +2144,7 @@ fn onKeyboardEvent(
                 state.active_repeat = null;
                 state.enqueueEvent(.{
                     .focus_changed = .{
-                        .window = current,
+                        .window = state.window(current),
                         .focused = false,
                     },
                 });
@@ -2206,7 +2168,7 @@ fn onKeyboardEvent(
         state.flushPointerMove();
         state.enqueueEvent(.{
             .key = .{
-                .window = win_id,
+                .window = state.window(win_id),
                 .physical = physical,
                 .logical = logical,
                 .state = key_state,
@@ -2464,7 +2426,7 @@ fn onTextInputEvent(
         if (has_commit) {
             state.enqueueEvent(.{
                 .text_committed = .{
-                    .window = win_id,
+                    .window = state.window(win_id),
                     .text = commit_text,
                 },
             });
@@ -2476,7 +2438,7 @@ fn onTextInputEvent(
             state.text_input_has_preedit = true;
             state.enqueueEvent(.{
                 .text_preedit = .{
-                    .window = win_id,
+                    .window = state.window(win_id),
                     .text = preedit_text,
                     .cursor = parsePreeditCursor(
                         preedit_text,
@@ -2655,7 +2617,7 @@ fn onPointerEvent(
             if (!prev.eql(win_id)) {
                 state.flushPointerMove();
                 state.flushPendingWheel();
-                state.enqueueEvent(.{ .pointer_left = prev });
+                state.enqueueEvent(.{ .pointer_left = state.window(prev) });
             }
         }
 
@@ -2676,7 +2638,7 @@ fn onPointerEvent(
             applyDefaultCursor(state, args[0].uint);
         state.enqueueEvent(.{
             .pointer_entered = .{
-                .window = win_id,
+                .window = state.window(win_id),
                 .position = state.pointer_position,
             },
         });
@@ -2690,7 +2652,7 @@ fn onPointerEvent(
                 state.flushPointerMove();
                 state.flushPendingWheel();
                 state.pointer_window = null;
-                state.enqueueEvent(.{ .pointer_left = current });
+                state.enqueueEvent(.{ .pointer_left = state.window(current) });
             }
         }
     } else if (opcode == protocol.wl_pointer_event_motion) {
@@ -2721,7 +2683,7 @@ fn onPointerEvent(
 
         state.enqueueEvent(.{
             .pointer_button = .{
-                .window = win_id,
+                .window = state.window(win_id),
                 .position = state.pointer_position,
                 .button = mapPointerButton(raw_button),
                 .state = button_state,
@@ -2788,7 +2750,7 @@ fn onRelativePointerEvent(
     const time_us = (@as(u64, args[0].uint) << 32) | args[1].uint;
     state.enqueueEvent(.{
         .pointer_relative = .{
-            .window = entry.id,
+            .window = entry.window(),
             .delta = .{
                 .x = protocol.wlFixedToF64(args[2].fixed),
                 .y = protocol.wlFixedToF64(args[3].fixed),
