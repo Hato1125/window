@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 
 const types = @import("../types.zig");
@@ -879,7 +878,7 @@ pub const Client = struct {
 
     pub fn unload(self: *Client, allocator: std.mem.Allocator) void {
         allocator.destroy(self.tables);
-        if (builtin.os.tag == .linux) _ = std.c.dlclose(self.handle);
+        _ = std.c.dlclose(self.handle);
     }
 
     pub fn marshal(

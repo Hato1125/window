@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 
 const root = @import("../root.zig");
@@ -765,8 +764,6 @@ fn mockCompositorThread(server_fd: i32, result: *ServerResult) void {
 }
 
 test "wayland lifecycle over socketpair" {
-    if (builtin.os.tag != .linux) return;
-
     const probe = std.c.dlopen(
         "libwayland-client.so.0",
         .{ .LAZY = true },
@@ -1438,8 +1435,6 @@ const MultiHandler = struct {
 };
 
 test "multi-window routing, dynamic creation/closing, and zero-window run" {
-    if (builtin.os.tag != .linux) return;
-
     const probe = std.c.dlopen(
         "libwayland-client.so.0",
         .{ .LAZY = true },
@@ -1926,8 +1921,6 @@ fn expectDelivery(
 }
 
 test "pointer moves are held to the output refresh and flushed in order" {
-    if (builtin.os.tag != .linux) return;
-
     const probe = std.c.dlopen(
         "libwayland-client.so.0",
         .{ .LAZY = true },
@@ -2067,8 +2060,6 @@ const RelativeHandler = struct {
 };
 
 test "relative pointer locks, reports motion, and releases" {
-    if (builtin.os.tag != .linux) return;
-
     const probe = std.c.dlopen(
         "libwayland-client.so.0",
         .{ .LAZY = true },

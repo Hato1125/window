@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 
 const protocol = @import("protocol.zig");
@@ -96,7 +95,7 @@ pub const FallbackCursor = struct {
     pub fn deinit(self: *FallbackCursor, client: *const Client) void {
         client.marshalDestroy(self.surface, protocol.wl_surface_destroy);
         self.themeDestroy(self.theme);
-        if (builtin.os.tag == .linux) _ = std.c.dlclose(self.handle);
+        _ = std.c.dlclose(self.handle);
     }
 
     pub fn applyDefault(

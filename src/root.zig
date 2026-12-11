@@ -61,10 +61,12 @@ test {
     _ = slot_map;
     _ = types;
     _ = waker_mod;
-    _ = wayland_backend;
-    _ = wayland_cursor;
-    _ = wayland_protocol;
-    _ = wayland_xkb;
-    _ = wire_test;
+    if (builtin.os.tag == .linux) {
+        _ = wayland_backend;
+        _ = wayland_cursor;
+        _ = wayland_protocol;
+        _ = wayland_xkb;
+        _ = wire_test;
+    }
     std.testing.refAllDecls(@This());
 }

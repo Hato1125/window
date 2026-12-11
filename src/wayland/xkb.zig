@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 
 const types = @import("../types.zig");
@@ -18,7 +17,6 @@ pub const InitError = error{
     ContextCreationFailed,
     LibraryNotFound,
     SymbolNotFound,
-    UnsupportedPlatform,
 };
 
 // zlinter-disable max_positional_args - libxkbcommon C ABI signature.
@@ -73,8 +71,6 @@ pub const Xkb = struct {
     keysymToUtf32: *const fn (u32) callconv(.c) u32,
 
     pub fn init() InitError!Xkb {
-        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
-
         const handle = std.c.dlopen(
             "libxkbcommon.so.0",
             .{ .LAZY = true },
@@ -189,7 +185,7 @@ pub const Xkb = struct {
         if (self.state) |state| self.stateUnref(state);
         if (self.keymap) |keymap| self.keymapUnref(keymap);
         self.contextUnref(self.context);
-        if (builtin.os.tag == .linux) _ = std.c.dlclose(self.handle);
+        _ = std.c.dlclose(self.handle);
     }
 
     pub fn loadKeymapFd(self: *Xkb, fd: i32, size: u32) void {
@@ -479,8 +475,6 @@ test "mapPhysicalKey translates standard evdev scancodes" {
 }
 
 test "Xkb resolves unmodified logical keys and repeat flags" {
-    if (builtin.os.tag != .linux) return;
-
     var xkb = Xkb.init() catch return error.SkipZigTest;
     defer xkb.deinit();
 
