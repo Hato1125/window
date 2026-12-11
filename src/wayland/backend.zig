@@ -298,16 +298,14 @@ const PendingWheel = struct {
 };
 
 const PendingTextInput = struct {
-    has_preedit: bool = false,
     preedit_text: []u8 = &.{},
     preedit_cursor_begin: i32 = 0,
     preedit_cursor_end: i32 = 0,
-    has_commit: bool = false,
     commit_text: []u8 = &.{},
 
     fn reset(self: *PendingTextInput, allocator: std.mem.Allocator) void {
-        if (self.preedit_text.len > 0) allocator.free(self.preedit_text);
-        if (self.commit_text.len > 0) allocator.free(self.commit_text);
+        allocator.free(self.preedit_text);
+        allocator.free(self.commit_text);
         self.* = .{};
     }
 
@@ -318,15 +316,11 @@ const PendingTextInput = struct {
         cursor_begin: i32,
         cursor_end: i32,
     ) Error!void {
-        const copy: []u8 = if (text.len > 0)
-            try allocator.dupe(u8, text)
-        else
-            &.{};
-        if (self.preedit_text.len > 0) allocator.free(self.preedit_text);
+        const copy = try allocator.dupe(u8, text);
+        allocator.free(self.preedit_text);
         self.preedit_text = copy;
         self.preedit_cursor_begin = cursor_begin;
         self.preedit_cursor_end = cursor_end;
-        self.has_preedit = true;
     }
 
     fn setCommit(
@@ -334,13 +328,9 @@ const PendingTextInput = struct {
         allocator: std.mem.Allocator,
         text: []const u8,
     ) Error!void {
-        const copy: []u8 = if (text.len > 0)
-            try allocator.dupe(u8, text)
-        else
-            &.{};
-        if (self.commit_text.len > 0) allocator.free(self.commit_text);
+        const copy = try allocator.dupe(u8, text);
+        allocator.free(self.commit_text);
         self.commit_text = copy;
-        self.has_commit = true;
     }
 };
 
@@ -428,15 +418,9 @@ const State = struct {
 
     fn freeEventMemory(self: *State, event: Event) void {
         switch (event) {
-            .pointer_moved => |ev| {
-                if (ev.samples.len > 0) self.allocator.free(ev.samples);
-            },
-            .text_committed => |ev| {
-                if (ev.text.len > 0) self.allocator.free(ev.text);
-            },
-            .text_preedit => |ev| {
-                if (ev.text.len > 0) self.allocator.free(ev.text);
-            },
+            .pointer_moved => |ev| self.allocator.free(ev.samples),
+            .text_committed => |ev| self.allocator.free(ev.text),
+            .text_preedit => |ev| self.allocator.free(ev.text),
             else => {},
         }
     }
@@ -451,6 +435,14 @@ const State = struct {
             self.freeEventMemory(event);
             self.allocation_failed = true;
         };
+    }
+
+    fn enabledTextInputWindow(self: *const State) ?WindowId {
+        const win_id = self.text_input_window orelse return null;
+        const entry_ptr = self.windows.get(win_id) orelse return null;
+        if (!entry_ptr.*.text_input_enabled) return null;
+
+        return win_id;
     }
 
     fn clearActivePreedit(self: *State, win_id: WindowId) void {
@@ -2368,66 +2360,41 @@ fn onTextInputEvent(
             return 0;
         };
     } else if (opcode == protocol.text_input_event_done) {
-        const win_id = state.text_input_window orelse {
-            state.pending_text_input.reset(state.allocator);
+        var pending = state.pending_text_input;
+        state.pending_text_input = .{};
+        const win_id = state.enabledTextInputWindow() orelse {
+            pending.reset(state.allocator);
             return 0;
         };
-        const entry_ptr = state.windows.get(win_id) orelse {
-            state.pending_text_input.reset(state.allocator);
-            return 0;
-        };
-        if (!entry_ptr.*.text_input_enabled) {
-            state.pending_text_input.reset(state.allocator);
-            return 0;
-        }
 
-        const commit_text = state.pending_text_input.commit_text;
-        const has_commit = state.pending_text_input.has_commit and
-            commit_text.len > 0;
-        state.pending_text_input.commit_text = &.{};
-        state.pending_text_input.has_commit = false;
-
-        const preedit_text = state.pending_text_input.preedit_text;
-        const preedit_begin = state.pending_text_input.preedit_cursor_begin;
-        const preedit_end = state.pending_text_input.preedit_cursor_end;
-        const has_new_preedit = state.pending_text_input.has_preedit and
-            preedit_text.len > 0;
-        state.pending_text_input.preedit_text = &.{};
-        state.pending_text_input.has_preedit = false;
-        state.pending_text_input.preedit_cursor_begin = 0;
-        state.pending_text_input.preedit_cursor_end = 0;
-
+        const has_commit = pending.commit_text.len > 0;
+        const has_preedit = pending.preedit_text.len > 0;
         // Per zwp_text_input_v3.done, clear active preedit before inserting
         // committed text; direct preedit updates without a commit replace in place.
-        if (state.text_input_has_preedit and (has_commit or !has_new_preedit))
+        if (state.text_input_has_preedit and (has_commit or !has_preedit))
             state.clearActivePreedit(win_id);
 
         if (has_commit) {
             state.enqueueEvent(.{
                 .text_committed = .{
                     .window = state.window(win_id),
-                    .text = commit_text,
+                    .text = pending.commit_text,
                 },
             });
-        } else if (commit_text.len > 0) {
-            state.allocator.free(commit_text);
         }
-
-        if (has_new_preedit) {
+        if (has_preedit) {
             state.text_input_has_preedit = true;
             state.enqueueEvent(.{
                 .text_preedit = .{
                     .window = state.window(win_id),
-                    .text = preedit_text,
+                    .text = pending.preedit_text,
                     .cursor = parsePreeditCursor(
-                        preedit_text,
-                        preedit_begin,
-                        preedit_end,
+                        pending.preedit_text,
+                        pending.preedit_cursor_begin,
+                        pending.preedit_cursor_end,
                     ),
                 },
             });
-        } else if (preedit_text.len > 0) {
-            state.allocator.free(preedit_text);
         }
     }
 
