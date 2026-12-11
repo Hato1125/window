@@ -1057,31 +1057,23 @@ pub const Window = struct {
         const state = self.state;
         const entry = state.windows.remove(self.id).?;
 
-        if (state.pointer_window) |focused| {
-            if (focused.eql(self.id)) {
-                state.pointer_window = null;
-                state.pending_wheel.reset();
-            }
+        if (state.pointer_window == self.id) {
+            state.pointer_window = null;
+            state.pending_wheel.reset();
         }
-        if (state.keyboard_window) |focused| {
-            if (focused.eql(self.id)) {
-                state.keyboard_window = null;
-                state.active_repeat = null;
-            }
+        if (state.keyboard_window == self.id) {
+            state.keyboard_window = null;
+            state.active_repeat = null;
         }
-        if (state.last_input_window) |src| {
-            if (src.eql(self.id)) {
-                state.last_input_window = null;
-                state.last_input_serial = null;
-            }
+        if (state.last_input_window == self.id) {
+            state.last_input_window = null;
+            state.last_input_serial = null;
         }
-        if (state.text_input_window) |focused| {
-            if (focused.eql(self.id)) {
-                if (entry.text_input_enabled) sendTextInputDisable(state);
-                state.text_input_window = null;
-                state.text_input_has_preedit = false;
-                state.pending_text_input.reset(state.allocator);
-            }
+        if (state.text_input_window == self.id) {
+            if (entry.text_input_enabled) sendTextInputDisable(state);
+            state.text_input_window = null;
+            state.text_input_has_preedit = false;
+            state.pending_text_input.reset(state.allocator);
         }
 
         entry.destroyResources(state.allocator);
@@ -1140,14 +1132,12 @@ pub const Window = struct {
         entry.text_input_enabled = true;
         entry.text_input_config = config;
 
-        if (state.text_input_window) |focused| {
-            if (focused.eql(self.id)) {
-                // Enabling resets any previous IME composition state on the compositor.
-                state.clearActivePreedit(self.id);
-                state.pending_text_input.reset(state.allocator);
-                sendTextInputEnable(state, entry);
-                _ = state.client.displayFlush(state.display);
-            }
+        if (state.text_input_window == self.id) {
+            // Enabling resets any previous IME composition state on the compositor.
+            state.clearActivePreedit(self.id);
+            state.pending_text_input.reset(state.allocator);
+            sendTextInputEnable(state, entry);
+            _ = state.client.displayFlush(state.display);
         }
     }
 
@@ -1159,14 +1149,12 @@ pub const Window = struct {
         entry.text_input_enabled = false;
         entry.cursor_rect = null;
 
-        if (state.text_input_window) |focused| {
-            if (focused.eql(self.id)) {
-                state.clearActivePreedit(self.id);
-                state.pending_text_input.reset(state.allocator);
-                if (was_enabled) {
-                    sendTextInputDisable(state);
-                    _ = state.client.displayFlush(state.display);
-                }
+        if (state.text_input_window == self.id) {
+            state.clearActivePreedit(self.id);
+            state.pending_text_input.reset(state.allocator);
+            if (was_enabled) {
+                sendTextInputDisable(state);
+                _ = state.client.displayFlush(state.display);
             }
         }
     }
@@ -1178,12 +1166,10 @@ pub const Window = struct {
         entry.cursor_rect = rect;
 
         if (!entry.text_input_enabled) return;
-        if (state.text_input_window) |focused| {
-            if (focused.eql(self.id)) {
-                sendTextInputCursorRect(state, rect);
-                sendTextInputCommit(state);
-                _ = state.client.displayFlush(state.display);
-            }
+        if (state.text_input_window == self.id) {
+            sendTextInputCursorRect(state, rect);
+            sendTextInputCommit(state);
+            _ = state.client.displayFlush(state.display);
         }
     }
 
@@ -1194,8 +1180,7 @@ pub const Window = struct {
         const entry = self.lookup();
         const seat = state.seat orelse return;
         const serial = state.last_input_serial orelse return;
-        const src = state.last_input_window orelse return;
-        if (!src.eql(self.id)) return;
+        if (state.last_input_window != self.id) return;
 
         var args: [2]WlArgument = .{
             .{ .object = @ptrCast(seat) },
@@ -1216,8 +1201,7 @@ pub const Window = struct {
         const entry = self.lookup();
         const seat = state.seat orelse return;
         const serial = state.last_input_serial orelse return;
-        const src = state.last_input_window orelse return;
-        if (!src.eql(self.id)) return;
+        if (state.last_input_window != self.id) return;
 
         var args: [3]WlArgument = .{
             .{ .object = @ptrCast(seat) },
@@ -1419,8 +1403,7 @@ fn hideCursor(state: *State) void {
 }
 
 fn showCursorOver(state: *State, entry: *const WindowEntry) void {
-    const win_id = state.pointer_window orelse return;
-    if (!win_id.eql(entry.id)) return;
+    if (state.pointer_window != entry.id) return;
     const serial = state.pointer_enter_serial orelse return;
 
     applyDefaultCursor(state, serial);
@@ -2138,17 +2121,15 @@ fn onKeyboardEvent(
         const surface_obj = args[1].object orelse return 0;
         const leaving_win = state.findWindowBySurface(@ptrCast(surface_obj)) orelse return 0;
 
-        if (state.keyboard_window) |current| {
-            if (current.eql(leaving_win)) {
-                state.keyboard_window = null;
-                state.active_repeat = null;
-                state.enqueueEvent(.{
-                    .focus_changed = .{
-                        .window = state.window(current),
-                        .focused = false,
-                    },
-                });
-            }
+        if (state.keyboard_window == leaving_win) {
+            state.keyboard_window = null;
+            state.active_repeat = null;
+            state.enqueueEvent(.{
+                .focus_changed = .{
+                    .window = state.window(leaving_win),
+                    .focused = false,
+                },
+            });
         }
     } else if (opcode == protocol.wl_keyboard_event_key) {
         const win_id = state.keyboard_window orelse return 0;
@@ -2362,12 +2343,10 @@ fn onTextInputEvent(
         const surface_obj = args[0].object orelse return 0;
         const leaving_win = state.findWindowBySurface(@ptrCast(surface_obj)) orelse return 0;
 
-        if (state.text_input_window) |current| {
-            if (current.eql(leaving_win)) {
-                state.pending_text_input.reset(state.allocator);
-                state.text_input_window = null;
-                state.clearActivePreedit(current);
-            }
+        if (state.text_input_window == leaving_win) {
+            state.pending_text_input.reset(state.allocator);
+            state.text_input_window = null;
+            state.clearActivePreedit(leaving_win);
         }
     } else if (opcode == protocol.text_input_event_preedit) {
         const raw = if (args[0].string) |ptr| std.mem.span(ptr) else "";
@@ -2647,13 +2626,11 @@ fn onPointerEvent(
         const leaving_win = state.findWindowBySurface(@ptrCast(surface_obj)) orelse
             return 0;
 
-        if (state.pointer_window) |current| {
-            if (current.eql(leaving_win)) {
-                state.flushPointerMove();
-                state.flushPendingWheel();
-                state.pointer_window = null;
-                state.enqueueEvent(.{ .pointer_left = state.window(current) });
-            }
+        if (state.pointer_window == leaving_win) {
+            state.flushPointerMove();
+            state.flushPendingWheel();
+            state.pointer_window = null;
+            state.enqueueEvent(.{ .pointer_left = state.window(leaving_win) });
         }
     } else if (opcode == protocol.wl_pointer_event_motion) {
         const entry = state.pointerEntry() orelse return 0;
@@ -2778,8 +2755,7 @@ fn onLockedPointerEvent(
 
     if (opcode == protocol.locked_pointer_event_locked) {
         entry.pointer_locked = true;
-        const win_id = entry.state.pointer_window orelse return 0;
-        if (win_id.eql(entry.id)) hideCursor(entry.state);
+        if (entry.state.pointer_window == entry.id) hideCursor(entry.state);
     } else if (opcode == protocol.locked_pointer_event_unlocked) {
         entry.pointer_locked = false;
         showCursorOver(entry.state, entry);
