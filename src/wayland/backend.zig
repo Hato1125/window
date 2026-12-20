@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
+const Clipboard = @import("clipboard.zig").Clipboard;
 const cursor_mod = @import("cursor.zig");
 const FallbackCursor = cursor_mod.FallbackCursor;
 const protocol = @import("protocol.zig");
@@ -391,6 +392,9 @@ const State = struct {
     },
     last_input_serial: ?u32 = null,
     last_input_window: ?WindowId = null,
+    // Of the last key or button that was pressed, or of the keyboard focus.
+    selection_serial: ?u32 = null,
+    clipboard: Clipboard,
     pending_wheel: PendingWheel = .{},
 
     keyboard_window: ?WindowId = null,
@@ -684,6 +688,11 @@ pub const App = struct {
             .wake_pipe = wake_pipe,
             .registry = registry,
             .xkb = Xkb.init() catch null,
+            .clipboard = .{
+                .client = &state.client,
+                .allocator = allocator,
+                .failed = &state.allocation_failed,
+            },
         };
         errdefer cleanupGlobals(state);
 
@@ -726,6 +735,19 @@ pub const App = struct {
         state.client.unload(allocator);
         state.wake_pipe.deinit();
         allocator.destroy(state);
+    }
+
+    // Puts `text` on the clipboard, for this and other programs to paste. It
+    // takes effect only right after a key or a button was pressed.
+    pub fn setClipboard(self: *App, text: []const u8) void {
+        const state = self.state;
+        state.clipboard.copy(text, state.selection_serial orelse return);
+    }
+
+    // The text on the clipboard, good until the next call. It waits up to a
+    // second for the program that copied it.
+    pub fn clipboard(self: *App) []const u8 {
+        return self.state.clipboard.paste(self.state.display);
     }
 
     pub fn waker(self: *const App) Waker {
@@ -1467,8 +1489,10 @@ fn releaseSeat(state: *State) void {
     releasePointer(state);
     releaseKeyboard(state);
     releaseTextInput(state);
+    state.clipboard.detach();
     state.last_input_serial = null;
     state.last_input_window = null;
+    state.selection_serial = null;
 
     const seat = state.seat orelse return;
     state.seat = null;
@@ -1484,6 +1508,7 @@ fn cleanupGlobals(state: *State) void {
     const client = &state.client;
 
     releaseSeat(state);
+    state.clipboard.deinit();
 
     if (state.xkb) |*xkb| {
         xkb.deinit();
@@ -1637,6 +1662,11 @@ fn bindGlobal(
             state.seat_global_name = 0;
             return err;
         };
+        try state.clipboard.attach(seat);
+    } else if (std.mem.eql(u8, iface_name, "wl_data_device_manager") and
+        state.clipboard.manager == null)
+    {
+        try state.clipboard.bind(state.registry, name, version, state.seat);
     } else if (std.mem.eql(u8, iface_name, "wp_cursor_shape_manager_v1")) {
         state.cursor_shape_manager = try client.bindRegistry(
             state.registry,
@@ -1688,6 +1718,11 @@ fn bindGlobal(
 fn removeGlobal(state: *State, name: u32) void {
     if (state.seat != null and state.seat_global_name == name) {
         releaseSeat(state);
+        return;
+    }
+
+    if (state.clipboard.manager != null and state.clipboard.manager_name == name) {
+        state.clipboard.unbind();
         return;
     }
 
@@ -2087,6 +2122,7 @@ fn onKeyboardEvent(
             _ = std.os.linux.close(fd);
         }
     } else if (opcode == protocol.wl_keyboard_event_enter) {
+        state.selection_serial = args[0].uint;
         const surface_obj = args[1].object orelse return 0;
         const surface: *WlProxy = @ptrCast(surface_obj);
         const win_id = state.findWindowBySurface(surface) orelse return 0;
@@ -2125,6 +2161,7 @@ fn onKeyboardEvent(
             });
         }
     } else if (opcode == protocol.wl_keyboard_event_key) {
+        if (args[3].uint == protocol.keyboard_key_pressed) state.selection_serial = args[0].uint;
         const win_id = state.keyboard_window orelse return 0;
         const evdev_code = args[2].uint;
         const raw_state = args[3].uint;
@@ -2624,6 +2661,7 @@ fn onPointerEvent(
         if (button_state == .pressed) {
             state.last_input_serial = args[0].uint;
             state.last_input_window = win_id;
+            state.selection_serial = args[0].uint;
         }
 
         state.enqueueEvent(.{

@@ -114,6 +114,26 @@ pub const pointer_axis_source_finger: u32 = 1;
 pub const pointer_axis_source_cont: u32 = 2;
 pub const pointer_axis_source_tilt: u32 = 3;
 
+pub const data_manager_create_source: u32 = 0;
+pub const data_manager_get_device: u32 = 1;
+
+pub const data_source_offer: u32 = 0;
+pub const data_source_destroy: u32 = 1;
+pub const data_source_event_send: u32 = 1;
+pub const data_source_event_cancelled: u32 = 2;
+
+pub const data_device_set_selection: u32 = 1;
+pub const data_device_release: u32 = 2;
+pub const data_device_event_data_offer: u32 = 0;
+pub const data_device_event_enter: u32 = 1;
+pub const data_device_event_leave: u32 = 2;
+pub const data_device_event_drop: u32 = 4;
+pub const data_device_event_selection: u32 = 5;
+
+pub const data_offer_receive: u32 = 1;
+pub const data_offer_destroy: u32 = 2;
+pub const data_offer_event_offer: u32 = 0;
+
 pub const evdev_btn_left: u32 = 0x110;
 pub const evdev_btn_right: u32 = 0x111;
 pub const evdev_btn_middle: u32 = 0x112;
@@ -236,6 +256,10 @@ const null_types: [6]?*const WlInterface = .{
 pub const CoreInterfaces = struct {
     wl_callback: *const WlInterface,
     wl_compositor: *const WlInterface,
+    wl_data_device: *const WlInterface,
+    wl_data_device_manager: *const WlInterface,
+    wl_data_offer: *const WlInterface,
+    wl_data_source: *const WlInterface,
     wl_keyboard: *const WlInterface,
     wl_output: *const WlInterface,
     wl_pointer: *const WlInterface,
@@ -748,6 +772,26 @@ pub const Client = struct {
                 *const WlInterface,
                 handle,
                 "wl_compositor_interface",
+            ),
+            .wl_data_device = try loadSymbol(
+                *const WlInterface,
+                handle,
+                "wl_data_device_interface",
+            ),
+            .wl_data_device_manager = try loadSymbol(
+                *const WlInterface,
+                handle,
+                "wl_data_device_manager_interface",
+            ),
+            .wl_data_offer = try loadSymbol(
+                *const WlInterface,
+                handle,
+                "wl_data_offer_interface",
+            ),
+            .wl_data_source = try loadSymbol(
+                *const WlInterface,
+                handle,
+                "wl_data_source_interface",
             ),
             .wl_keyboard = try loadSymbol(
                 *const WlInterface,

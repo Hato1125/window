@@ -45,6 +45,8 @@ pub const WindowsHandle = types.WindowsHandle;
 const waker_mod = @import("waker.zig");
 pub const Waker = waker_mod.Waker;
 const wayland_backend = @import("wayland/backend.zig");
+const wayland_clipboard = @import("wayland/clipboard.zig");
+const wayland_clipboard_test = @import("wayland/clipboard_test.zig");
 const wayland_cursor = @import("wayland/cursor.zig");
 const wayland_protocol = @import("wayland/protocol.zig");
 const wayland_xkb = @import("wayland/xkb.zig");
@@ -63,6 +65,8 @@ test {
     _ = waker_mod;
     if (builtin.os.tag == .linux) {
         _ = wayland_backend;
+        _ = wayland_clipboard;
+        _ = wayland_clipboard_test;
         _ = wayland_cursor;
         _ = wayland_protocol;
         _ = wayland_xkb;
