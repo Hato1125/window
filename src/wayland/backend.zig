@@ -63,15 +63,66 @@ const MoveThrottle = struct {
     samples: std.ArrayList(PointerSample) = .empty,
 };
 
-const WindowEntry = struct {
-    state: *State,
-    id: WindowId,
-    surface: *WlProxy,
+// What the compositor offers, for the roles that bind their own.
+const Global = struct {
+    name: u32,
+    interface: []const u8,
+    version: u32,
+};
+
+/// Makes a surface a window of a kind that this package does not know.
+/// `App.createSurface` takes it over.
+pub const Role = struct {
+    context: *anyopaque,
+    /// Creates the objects of the role for the surface and listens to them.
+    attach: *const fn (*anyopaque, Surface) Error!void,
+    /// Destroys them and `context`. Called once, also when `attach` failed.
+    destroy: *const fn (*anyopaque) void,
+};
+
+/// The surface that a role works on.
+pub const Surface = struct {
+    entry: *WindowEntry,
+
+    pub fn proxy(self: Surface) *WlProxy {
+        return self.entry.surface;
+    }
+
+    /// The compositor has settled the size and the role has acknowledged
+    /// it. A side that is 0 stays as it is.
+    pub fn configure(self: Surface, width: u32, height: u32) void {
+        self.entry.configure(width, height);
+    }
+
+    pub fn requestClose(self: Surface) void {
+        self.entry.state.enqueueEvent(.{
+            .close_requested = self.entry.window(),
+        });
+    }
+};
+
+const Toplevel = struct {
     xdg_surface: *WlProxy,
     xdg_toplevel: *WlProxy,
+    decoration: ?*WlProxy,
+};
+
+const Kind = union(enum) {
+    custom: Role,
+    none,
+    toplevel: Toplevel,
+};
+
+const WindowEntry = struct {
+    state: *State,
+    id: WindowId = .{
+        .index = 0,
+        .generation = 0,
+    },
+    surface: *WlProxy,
+    kind: Kind = .none,
     viewport: ?*WlProxy = null,
     fractional_scale: ?*WlProxy = null,
-    decoration: ?*WlProxy = null,
     frame_callback: ?*WlProxy = null,
     entered_outputs: std.ArrayList(*WlProxy) = .empty,
     logical_width: u32,
@@ -96,6 +147,114 @@ const WindowEntry = struct {
 
     fn window(self: *const WindowEntry) Window {
         return self.state.window(self.id);
+    }
+
+    fn toplevel(self: *const WindowEntry) ?*WlProxy {
+        return switch (self.kind) {
+            .custom, .none => null,
+            .toplevel => |made| made.xdg_toplevel,
+        };
+    }
+
+    fn becomeToplevel(
+        self: *WindowEntry,
+        wm_base: *WlProxy,
+        config: WindowConfig,
+    ) Error!void {
+        const client = &self.state.client;
+
+        var surface_args: [2]WlArgument = .{
+            .{ .new_id = 0 },
+            .{ .object = @ptrCast(self.surface) },
+        };
+        const xdg_surface = try client.marshalConstructor(
+            wm_base,
+            protocol.xdg_wm_base_get_xdg_surface,
+            &client.tables.xdg_surface,
+            &surface_args,
+        );
+        errdefer client.marshalDestroy(
+            xdg_surface,
+            protocol.xdg_surface_destroy,
+        );
+        try client.addDispatcher(xdg_surface, onXdgSurfaceEvent, self);
+
+        var toplevel_args: [1]WlArgument = .{.{ .new_id = 0 }};
+        const xdg_toplevel = try client.marshalConstructor(
+            xdg_surface,
+            protocol.xdg_surface_get_toplevel,
+            &client.tables.xdg_toplevel,
+            &toplevel_args,
+        );
+        errdefer client.marshalDestroy(
+            xdg_toplevel,
+            protocol.xdg_toplevel_destroy,
+        );
+        try client.addDispatcher(xdg_toplevel, onXdgToplevelEvent, self);
+
+        const decoration = if (self.state.decoration_manager) |dec_mgr| dec: {
+            var dec_args: [2]WlArgument = .{
+                .{ .new_id = 0 },
+                .{ .object = @ptrCast(xdg_toplevel) },
+            };
+            const proxy = try client.marshalConstructor(
+                dec_mgr,
+                protocol.decoration_mgr_get_toplevel,
+                &client.tables.toplevel_decoration,
+                &dec_args,
+            );
+            var mode_args: [1]WlArgument = .{
+                .{ .uint = protocol.decoration_mode_server_side },
+            };
+            client.marshal(
+                proxy,
+                protocol.toplevel_decoration_set_mode,
+                &mode_args,
+            );
+            break :dec proxy;
+        } else null;
+
+        var title_args: [1]WlArgument = .{.{ .string = config.title.ptr }};
+        client.marshal(
+            xdg_toplevel,
+            protocol.xdg_toplevel_set_title,
+            &title_args,
+        );
+
+        var app_id_args: [1]WlArgument = .{.{ .string = config.app_id.ptr }};
+        client.marshal(
+            xdg_toplevel,
+            protocol.xdg_toplevel_set_app_id,
+            &app_id_args,
+        );
+
+        self.kind = .{ .toplevel = .{
+            .xdg_surface = xdg_surface,
+            .xdg_toplevel = xdg_toplevel,
+            .decoration = decoration,
+        } };
+    }
+
+    // A side that is 0 stays as it is.
+    fn configure(self: *WindowEntry, width: u32, height: u32) void {
+        if (width > 0) self.logical_width = width;
+        if (height > 0) self.logical_height = height;
+
+        const next = self.recalculateMetrics();
+        const changed = !self.emitted_initial_metrics or !self.metrics.eql(next);
+        self.metrics = next;
+        self.configured = true;
+        self.applySurfaceScaleState();
+
+        if (changed) {
+            self.emitted_initial_metrics = true;
+            self.state.enqueueEvent(.{
+                .metrics_changed = .{
+                    .window = self.window(),
+                    .metrics = next,
+                },
+            });
+        }
     }
 
     fn refreshIntervalNs(self: *const WindowEntry) i128 {
@@ -257,14 +416,26 @@ const WindowEntry = struct {
             self.locked_pointer = null;
         }
         // Role and extension objects must be destroyed before wl_surface.
-        if (self.decoration) |decoration| {
-            client.marshalDestroy(
-                decoration,
-                protocol.toplevel_decoration_destroy,
-            );
+        switch (self.kind) {
+            .custom => |role| role.destroy(role.context),
+            .none => {},
+            .toplevel => |made| {
+                if (made.decoration) |decoration| {
+                    client.marshalDestroy(
+                        decoration,
+                        protocol.toplevel_decoration_destroy,
+                    );
+                }
+                client.marshalDestroy(
+                    made.xdg_toplevel,
+                    protocol.xdg_toplevel_destroy,
+                );
+                client.marshalDestroy(
+                    made.xdg_surface,
+                    protocol.xdg_surface_destroy,
+                );
+            },
         }
-        client.marshalDestroy(self.xdg_toplevel, protocol.xdg_toplevel_destroy);
-        client.marshalDestroy(self.xdg_surface, protocol.xdg_surface_destroy);
         if (self.fractional_scale) |fractional| {
             client.marshalDestroy(
                 fractional,
@@ -407,6 +578,7 @@ const State = struct {
     text_input_has_preedit: bool = false,
     pending_text_input: PendingTextInput = .{},
 
+    globals: std.ArrayList(Global) = .empty,
     outputs: std.ArrayList(*OutputEntry) = .empty,
     windows: SlotMap(*WindowEntry) = .{},
     pending_events: std.ArrayList(Event) = .empty,
@@ -759,14 +931,72 @@ pub const App = struct {
     }
 
     pub fn createWindow(self: *App, config: WindowConfig) Error!Window {
+        const wm_base = self.state.wm_base orelse return error.MissingGlobal;
+        const entry = try self.createEntry(config.width, config.height);
+        errdefer self.destroyEntry(entry);
+        try entry.becomeToplevel(wm_base, config);
+
+        return self.show(entry);
+    }
+
+    /// Opens a window whose kind `role` decides. The size holds until the
+    /// role configures the surface.
+    pub fn createSurface(
+        self: *App,
+        width: u32,
+        height: u32,
+        role: Role,
+    ) Error!Window {
+        const entry = self.createEntry(width, height) catch |err| {
+            role.destroy(role.context);
+            return err;
+        };
+        errdefer self.destroyEntry(entry);
+
+        entry.kind = .{ .custom = role };
+        try role.attach(role.context, .{ .entry = entry });
+
+        return self.show(entry);
+    }
+
+    pub fn gpa(self: *const App) std.mem.Allocator {
+        return self.state.allocator;
+    }
+
+    /// For the requests of a role. Valid until `deinit`.
+    pub fn connection(self: *const App) *const Client {
+        return &self.state.client;
+    }
+
+    /// Binds a global that the compositor offers, at `version` or an older
+    /// one. The caller destroys it.
+    pub fn bindGlobal(
+        self: *App,
+        interface: *const protocol.WlInterface,
+        version: u32,
+    ) Error!*WlProxy {
         const state = self.state;
-        const allocator = state.allocator;
+        const wanted = std.mem.span(interface.name);
+        for (state.globals.items) |global| {
+            if (!std.mem.eql(u8, global.interface, wanted)) continue;
+
+            return state.client.bindRegistry(
+                state.registry,
+                global.name,
+                interface,
+                @min(global.version, version),
+            );
+        }
+
+        return error.MissingGlobal;
+    }
+
+    fn createEntry(self: *App, width: u32, height: u32) Error!*WindowEntry {
+        const state = self.state;
         const client = &state.client;
         const compositor = state.compositor orelse return error.MissingGlobal;
-        const wm_base = state.wm_base orelse return error.MissingGlobal;
-
-        const width = @max(config.width, 1);
-        const height = @max(config.height, 1);
+        const entry = try state.allocator.create(WindowEntry);
+        errdefer state.allocator.destroy(entry);
 
         var surface_args: [1]WlArgument = .{.{ .new_id = 0 }};
         const surface = try client.marshalConstructor(
@@ -776,33 +1006,7 @@ pub const App = struct {
             &surface_args,
         );
         errdefer client.marshalDestroy(surface, protocol.wl_surface_destroy);
-
-        var xdg_surface_args: [2]WlArgument = .{
-            .{ .new_id = 0 },
-            .{ .object = @ptrCast(surface) },
-        };
-        const xdg_surface = try client.marshalConstructor(
-            wm_base,
-            protocol.xdg_wm_base_get_xdg_surface,
-            &client.tables.xdg_surface,
-            &xdg_surface_args,
-        );
-        errdefer client.marshalDestroy(
-            xdg_surface,
-            protocol.xdg_surface_destroy,
-        );
-
-        var toplevel_args: [1]WlArgument = .{.{ .new_id = 0 }};
-        const xdg_toplevel = try client.marshalConstructor(
-            xdg_surface,
-            protocol.xdg_surface_get_toplevel,
-            &client.tables.xdg_toplevel,
-            &toplevel_args,
-        );
-        errdefer client.marshalDestroy(
-            xdg_toplevel,
-            protocol.xdg_toplevel_destroy,
-        );
+        try client.addDispatcher(surface, onSurfaceEvent, entry);
 
         const viewport = if (state.viewporter) |vp_mgr| vp: {
             var vp_args: [2]WlArgument = .{
@@ -833,84 +1037,41 @@ pub const App = struct {
         } else null;
         errdefer if (fractional) |fs|
             client.marshalDestroy(fs, protocol.fractional_scale_destroy);
-
-        const decoration = if (state.decoration_manager) |dec_mgr| dec: {
-            var dec_args: [2]WlArgument = .{
-                .{ .new_id = 0 },
-                .{ .object = @ptrCast(xdg_toplevel) },
-            };
-            const proxy = try client.marshalConstructor(
-                dec_mgr,
-                protocol.decoration_mgr_get_toplevel,
-                &client.tables.toplevel_decoration,
-                &dec_args,
-            );
-            var mode_args: [1]WlArgument = .{
-                .{ .uint = protocol.decoration_mode_server_side },
-            };
-            client.marshal(
-                proxy,
-                protocol.toplevel_decoration_set_mode,
-                &mode_args,
-            );
-            break :dec proxy;
-        } else null;
-        errdefer if (decoration) |dec|
-            client.marshalDestroy(dec, protocol.toplevel_decoration_destroy);
-
-        const entry = try allocator.create(WindowEntry);
-        errdefer allocator.destroy(entry);
-
-        const initial_metrics = Metrics.compute(.{
-            .width = @floatFromInt(width),
-            .height = @floatFromInt(height),
-        }, 1.0);
-
-        entry.* = .{
-            .state = state,
-            .id = .{
-                .index = 0,
-                .generation = 0,
-            },
-            .surface = surface,
-            .xdg_surface = xdg_surface,
-            .xdg_toplevel = xdg_toplevel,
-            .viewport = viewport,
-            .fractional_scale = fractional,
-            .decoration = decoration,
-            .logical_width = width,
-            .logical_height = height,
-            .metrics = initial_metrics,
-        };
-
-        try client.addDispatcher(surface, onSurfaceEvent, entry);
-        try client.addDispatcher(xdg_surface, onXdgSurfaceEvent, entry);
-        try client.addDispatcher(xdg_toplevel, onXdgToplevelEvent, entry);
         if (fractional) |fs|
             try client.addDispatcher(fs, onFractionalScaleEvent, entry);
 
-        const id = try state.windows.insert(allocator, entry);
-        entry.id = id;
+        const logical_width = @max(width, 1);
+        const logical_height = @max(height, 1);
+        entry.* = .{
+            .state = state,
+            .surface = surface,
+            .viewport = viewport,
+            .fractional_scale = fractional,
+            .logical_width = logical_width,
+            .logical_height = logical_height,
+            .metrics = .compute(.{
+                .width = @floatFromInt(logical_width),
+                .height = @floatFromInt(logical_height),
+            }, 1.0),
+        };
 
-        var title_args: [1]WlArgument = .{.{ .string = config.title.ptr }};
-        client.marshal(
-            xdg_toplevel,
-            protocol.xdg_toplevel_set_title,
-            &title_args,
-        );
+        return entry;
+    }
 
-        var app_id_args: [1]WlArgument = .{.{ .string = config.app_id.ptr }};
-        client.marshal(
-            xdg_toplevel,
-            protocol.xdg_toplevel_set_app_id,
-            &app_id_args,
-        );
+    fn destroyEntry(self: *App, entry: *WindowEntry) void {
+        entry.destroyResources(self.state.allocator);
+        self.state.allocator.destroy(entry);
+    }
+
+    fn show(self: *App, entry: *WindowEntry) Error!Window {
+        const state = self.state;
+        entry.id = try state.windows.insert(state.allocator, entry);
 
         // Initial empty commit triggers the compositor's configure sequence.
-        client.marshal(surface, protocol.wl_surface_commit, null);
-        _ = client.displayFlush(state.display);
+        state.client.marshal(entry.surface, protocol.wl_surface_commit, null);
+        _ = state.client.displayFlush(state.display);
 
-        return state.window(id);
+        return entry.window();
     }
 
     pub fn run(self: *App, handler: anytype) Error!void {
@@ -1192,7 +1353,7 @@ pub const Window = struct {
     /// handling a press in this window.
     pub fn startMove(self: Window) void {
         const state = self.state;
-        const entry = self.lookup();
+        const toplevel = self.lookup().toplevel() orelse return;
         const seat = state.seat orelse return;
         const serial = state.last_input_serial orelse return;
         if (state.last_input_window != self.id) return;
@@ -1202,7 +1363,7 @@ pub const Window = struct {
             .{ .uint = serial },
         };
         state.client.marshal(
-            entry.xdg_toplevel,
+            toplevel,
             protocol.xdg_toplevel_move,
             &args,
         );
@@ -1213,7 +1374,7 @@ pub const Window = struct {
     /// called while handling a press in this window.
     pub fn startResize(self: Window, edge: ResizeEdge) void {
         const state = self.state;
-        const entry = self.lookup();
+        const toplevel = self.lookup().toplevel() orelse return;
         const seat = state.seat orelse return;
         const serial = state.last_input_serial orelse return;
         if (state.last_input_window != self.id) return;
@@ -1224,7 +1385,7 @@ pub const Window = struct {
             .{ .uint = encodeResizeEdge(edge) },
         };
         state.client.marshal(
-            entry.xdg_toplevel,
+            toplevel,
             protocol.xdg_toplevel_resize,
             &args,
         );
@@ -1233,9 +1394,10 @@ pub const Window = struct {
 
     pub fn maximize(self: Window) void {
         const state = self.state;
+        const toplevel = self.lookup().toplevel() orelse return;
 
         state.client.marshal(
-            self.lookup().xdg_toplevel,
+            toplevel,
             protocol.xdg_toplevel_set_maximized,
             null,
         );
@@ -1244,9 +1406,10 @@ pub const Window = struct {
 
     pub fn unmaximize(self: Window) void {
         const state = self.state;
+        const toplevel = self.lookup().toplevel() orelse return;
 
         state.client.marshal(
-            self.lookup().xdg_toplevel,
+            toplevel,
             protocol.xdg_toplevel_unset_maximized,
             null,
         );
@@ -1259,9 +1422,10 @@ pub const Window = struct {
 
     pub fn minimize(self: Window) void {
         const state = self.state;
+        const toplevel = self.lookup().toplevel() orelse return;
 
         state.client.marshal(
-            self.lookup().xdg_toplevel,
+            toplevel,
             protocol.xdg_toplevel_set_minimized,
             null,
         );
@@ -1529,6 +1693,9 @@ fn cleanupGlobals(state: *State) void {
     }
     state.outputs.deinit(state.allocator);
 
+    for (state.globals.items) |global| state.allocator.free(global.interface);
+    state.globals.deinit(state.allocator);
+
     if (state.text_input_manager) |mgr|
         client.marshalDestroy(mgr, protocol.text_input_mgr_destroy);
     if (state.relative_pointer_manager) |mgr|
@@ -1569,6 +1736,9 @@ fn onRegistryEvent(
         const iface_ptr = args[1].string orelse return 0;
         const iface_name = std.mem.span(iface_ptr);
         const version = args[2].uint;
+        noteGlobal(state, name, iface_name, version) catch {
+            state.allocation_failed = true;
+        };
         bindGlobal(state, name, iface_name, version) catch {
             state.allocation_failed = true;
         };
@@ -1577,6 +1747,22 @@ fn onRegistryEvent(
     }
 
     return 0;
+}
+
+fn noteGlobal(
+    state: *State,
+    name: u32,
+    interface: []const u8,
+    version: u32,
+) Error!void {
+    const owned = try state.allocator.dupe(u8, interface);
+    errdefer state.allocator.free(owned);
+
+    try state.globals.append(state.allocator, .{
+        .name = name,
+        .interface = owned,
+        .version = version,
+    });
 }
 
 fn bindGlobal(
@@ -1716,6 +1902,14 @@ fn bindGlobal(
 }
 
 fn removeGlobal(state: *State, name: u32) void {
+    for (state.globals.items, 0..) |global, index| {
+        if (global.name != name) continue;
+
+        state.allocator.free(global.interface);
+        _ = state.globals.swapRemove(index);
+        break;
+    }
+
     if (state.seat != null and state.seat_global_name == name) {
         releaseSeat(state);
         return;
@@ -1849,7 +2043,7 @@ fn onSurfaceEvent(
 
 fn onXdgSurfaceEvent(
     impl: ?*const anyopaque,
-    _: ?*anyopaque,
+    target: ?*anyopaque,
     opcode: u32,
     _: *const WlMessage,
     args: [*]const WlArgument,
@@ -1859,29 +2053,17 @@ fn onXdgSurfaceEvent(
     const mutable_raw = @constCast(impl orelse return 0);
     const entry: *WindowEntry = @ptrCast(@alignCast(mutable_raw));
 
+    const proxy: *WlProxy = @ptrCast(target orelse return 0);
+
     var ack_args: [1]WlArgument = .{.{ .uint = args[0].uint }};
     entry.state.client.marshal(
-        entry.xdg_surface,
+        proxy,
         protocol.xdg_surface_ack_configure,
         &ack_args,
     );
 
-    if (entry.pending_width > 0 and entry.pending_height > 0) {
-        entry.logical_width = entry.pending_width;
-        entry.logical_height = entry.pending_height;
-        entry.pending_width = 0;
-        entry.pending_height = 0;
-    }
-
-    const next = entry.recalculateMetrics();
-    const changed = !entry.emitted_initial_metrics or !entry.metrics.eql(next);
-    const maximized_changed = entry.maximized != entry.pending_maximized;
-    entry.metrics = next;
-    entry.maximized = entry.pending_maximized;
-    entry.configured = true;
-    entry.applySurfaceScaleState();
-
-    if (maximized_changed) {
+    if (entry.maximized != entry.pending_maximized) {
+        entry.maximized = entry.pending_maximized;
         entry.state.enqueueEvent(.{
             .maximized_changed = .{
                 .window = entry.window(),
@@ -1890,14 +2072,14 @@ fn onXdgSurfaceEvent(
         });
     }
 
-    if (changed) {
-        entry.emitted_initial_metrics = true;
-        entry.state.enqueueEvent(.{
-            .metrics_changed = .{
-                .window = entry.window(),
-                .metrics = next,
-            },
-        });
+    const is_sized = entry.pending_width > 0 and entry.pending_height > 0;
+    entry.configure(
+        if (is_sized) entry.pending_width else 0,
+        if (is_sized) entry.pending_height else 0,
+    );
+    if (is_sized) {
+        entry.pending_width = 0;
+        entry.pending_height = 0;
     }
 
     return 0;

@@ -48,12 +48,18 @@ const wayland_backend = @import("wayland/backend.zig");
 const wayland_clipboard = @import("wayland/clipboard.zig");
 const wayland_clipboard_test = @import("wayland/clipboard_test.zig");
 const wayland_cursor = @import("wayland/cursor.zig");
+const wayland_extension = @import("wayland/extension.zig");
 const wayland_protocol = @import("wayland/protocol.zig");
 const wayland_xkb = @import("wayland/xkb.zig");
 const wire_test = @import("wayland/wire_test.zig");
 
 pub const App = platform.App;
 pub const Window = platform.Window;
+// To add a kind of window that Wayland knows but this package does not.
+pub const wayland = switch (builtin.os.tag) {
+    .linux => wayland_extension,
+    else => struct {},
+};
 const platform = switch (builtin.os.tag) {
     .linux => wayland_backend,
     else => @compileError("window supports only Linux for now"),

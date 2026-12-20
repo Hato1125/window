@@ -690,7 +690,7 @@ pub const ProtocolTables = struct {
     }
 };
 
-fn msg(
+pub fn msg(
     name: [*:0]const u8,
     signature: [*:0]const u8,
     arg_types: []const ?*const WlInterface,
@@ -702,7 +702,7 @@ fn msg(
     };
 }
 
-fn iface(
+pub fn iface(
     name: [*:0]const u8,
     version: c_int,
     methods: []const WlMessage,

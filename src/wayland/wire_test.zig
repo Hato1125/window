@@ -1528,6 +1528,7 @@ const global_cursor_shape: u32 = 6;
 const global_output: u32 = 8;
 const global_relative_pointer: u32 = 9;
 const global_pointer_constraints: u32 = 10;
+const global_panel: u32 = 90;
 
 // Follows what a client asks of the mock compositor; keeps a partial
 // message until the rest of it arrives.
@@ -1561,6 +1562,10 @@ const PointerMock = struct {
     lock_args: [4]u32 = @splat(0),
     locked_destroyed: bool = false,
     hidden_cursor_serial: u32 = 0,
+    panel_mgr_id: u32 = 0,
+    panel_id: u32 = 0,
+    panel_surface: u32 = 0,
+    panel_destroyed_first: bool = false,
 
     // Reads what the client sent; false once it is gone or silent too long.
     fn pump(self: *PointerMock) bool {
@@ -1642,6 +1647,11 @@ const PointerMock = struct {
             self.locked_id = word(payload, 0);
             for (&self.lock_args, 1..) |*arg, index|
                 arg.* = word(payload, index);
+        } else if (sender != 0 and sender == self.panel_mgr_id and opcode == 0) {
+            self.panel_id = word(payload, 0);
+            self.panel_surface = word(payload, 1);
+        } else if (sender != 0 and sender == self.panel_id and opcode == 0) {
+            self.panel_destroyed_first = !self.surface_destroyed;
         } else if (sender != 0 and sender == self.relative_id and opcode == 0) {
             self.relative_destroyed = true;
         } else if (sender != 0 and sender == self.locked_id and opcode == 0) {
@@ -1658,6 +1668,7 @@ const PointerMock = struct {
             global_output => self.output_id = id,
             global_relative_pointer => self.relative_mgr_id = id,
             global_pointer_constraints => self.constraints_id = id,
+            global_panel => self.panel_mgr_id = id,
             else => {},
         }
     }
@@ -2117,4 +2128,218 @@ test "relative pointer locks, reports motion, and releases" {
     try std.testing.expectEqual(@as(u32, 2), server.cursor_shape_sets);
     try std.testing.expect(server.relative_destroyed);
     try std.testing.expect(server.locked_destroyed);
+}
+
+const panel_requests = [_]protocol.WlMessage{
+    protocol.msg("get_panel", "no", &.{ null, null }),
+};
+const panel_shell: protocol.WlInterface = protocol.iface(
+    "test_panel_shell",
+    1,
+    &panel_requests,
+    &.{},
+);
+const panel_object_requests = [_]protocol.WlMessage{
+    protocol.msg("destroy", "", &.{}),
+};
+const panel_object_events = [_]protocol.WlMessage{
+    protocol.msg("configure", "uu", &.{ null, null }),
+    protocol.msg("closed", "", &.{}),
+};
+const panel_object: protocol.WlInterface = protocol.iface(
+    "test_panel",
+    1,
+    &panel_object_requests,
+    &panel_object_events,
+);
+
+// A kind of window that only this test knows.
+const Panel = struct {
+    app: *App,
+    surface: root.wayland.Surface = undefined,
+    shell: ?*protocol.WlProxy = null,
+    object: ?*protocol.WlProxy = null,
+    destroyed: usize = 0,
+
+    fn role(self: *Panel) root.wayland.Role {
+        return .{
+            .context = self,
+            .attach = attach,
+            .destroy = destroy,
+        };
+    }
+
+    fn attach(context: *anyopaque, surface: root.wayland.Surface) root.Error!void {
+        const self: *Panel = @ptrCast(@alignCast(context));
+        const connection = self.app.connection();
+        self.surface = surface;
+        self.shell = try self.app.bindGlobal(&panel_shell, 1);
+
+        var args: [2]protocol.WlArgument = .{
+            .{ .new_id = 0 },
+            .{ .object = @ptrCast(surface.proxy()) },
+        };
+        self.object = try connection.marshalConstructor(
+            self.shell.?,
+            0,
+            &panel_object,
+            &args,
+        );
+        try connection.addDispatcher(self.object.?, onPanelEvent, self);
+    }
+
+    fn destroy(context: *anyopaque) void {
+        const self: *Panel = @ptrCast(@alignCast(context));
+        const connection = self.app.connection();
+        if (self.object) |object| connection.marshalDestroy(object, 0);
+        if (self.shell) |shell| connection.proxyDestroy(shell);
+        self.destroyed += 1;
+    }
+};
+
+fn onPanelEvent(
+    impl: ?*const anyopaque,
+    _: ?*anyopaque,
+    opcode: u32,
+    _: *const protocol.WlMessage,
+    args: [*]const protocol.WlArgument,
+) callconv(.c) c_int {
+    const self: *Panel = @ptrCast(@alignCast(@constCast(impl.?)));
+    if (opcode == 0)
+        self.surface.configure(args[0].uint, args[1].uint)
+    else
+        self.surface.requestClose();
+
+    return 0;
+}
+
+fn hasPanel(mock: *const PointerMock) bool {
+    return mock.panel_id != 0;
+}
+
+fn mockPanelThread(server_fd: i32, result: *PointerMock) void {
+    defer _ = std.os.linux.close(server_fd);
+    var mock: PointerMock = .{ .fd = server_fd };
+    defer result.* = mock;
+
+    if (!mock.waitFor(hasRegistryAndSync)) return;
+    mock.advertise(global_compositor, "wl_compositor", 6) catch return;
+    mock.advertise(global_wm_base, "xdg_wm_base", 5) catch return;
+    mock.advertise(global_panel, "test_panel_shell", 3) catch return;
+    mock.answerSync();
+
+    if (!mock.waitFor(hasPanel)) return;
+    sendWordsEvent(server_fd, mock.panel_id, 0, &.{ 1200, 0 });
+    if (!mock.waitFor(hasFrameRequest)) return;
+
+    sendEmptyEvent(server_fd, mock.panel_id, 1);
+    _ = mock.waitFor(hasDestroyedSurface);
+}
+
+const PanelHandler = struct {
+    metrics: ?Metrics = null,
+    frames: usize = 0,
+
+    pub fn onEvent(self: *PanelHandler, app: *App, event: Event) void {
+        switch (event) {
+            .metrics_changed => |changed| self.metrics = changed.metrics,
+            .frame => |win| {
+                self.frames += 1;
+                // None of these applies to a window of another kind.
+                win.maximize();
+                win.minimize();
+            },
+            .close_requested => |win| {
+                win.close();
+                app.quit();
+            },
+            else => {},
+        }
+    }
+};
+
+test "a role from outside gets a size, frames, and the close request" {
+    const probe = std.c.dlopen(
+        "libwayland-client.so.0",
+        .{ .LAZY = true },
+    ) orelse return error.SkipZigTest;
+    _ = std.c.dlclose(probe);
+
+    var pair: [2]i32 = .{ -1, -1 };
+    const sock_type: u32 = std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC;
+    const rc = std.os.linux.socketpair(
+        std.os.linux.AF.UNIX,
+        sock_type,
+        0,
+        &pair,
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+
+    var server: PointerMock = .{ .fd = -1 };
+    const server_thread = try std.Thread.spawn(.{}, mockPanelThread, .{
+        pair[0],
+        &server,
+    });
+
+    var app = try App.initWithFd(std.testing.allocator, pair[1]);
+    defer app.deinit();
+
+    var panel: Panel = .{ .app = &app };
+    const win = try app.createSurface(0, 40, panel.role());
+    win.requestFrame();
+
+    var handler: PanelHandler = .{};
+    try app.run(&handler);
+    server_thread.join();
+
+    const metrics = handler.metrics orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f64, 1200.0), metrics.logical_size.width);
+    try std.testing.expectEqual(@as(f64, 40.0), metrics.logical_size.height);
+    try std.testing.expectEqual(@as(usize, 1), handler.frames);
+    try std.testing.expectEqual(@as(usize, 1), panel.destroyed);
+    try std.testing.expectEqual(server.surface_id, server.panel_surface);
+    try std.testing.expectEqual(@as(u32, 0), server.toplevel_id);
+    try std.testing.expect(server.panel_destroyed_first);
+}
+
+test "a role whose global is missing is destroyed once" {
+    const probe = std.c.dlopen(
+        "libwayland-client.so.0",
+        .{ .LAZY = true },
+    ) orelse return error.SkipZigTest;
+    _ = std.c.dlclose(probe);
+
+    var pair: [2]i32 = .{ -1, -1 };
+    const sock_type: u32 = std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC;
+    const rc = std.os.linux.socketpair(
+        std.os.linux.AF.UNIX,
+        sock_type,
+        0,
+        &pair,
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+
+    const server_thread = try std.Thread.spawn(.{}, mockBareThread, .{pair[0]});
+
+    var app = try App.initWithFd(std.testing.allocator, pair[1]);
+    defer server_thread.join();
+    defer app.deinit();
+
+    var panel: Panel = .{ .app = &app };
+    try std.testing.expectError(
+        error.MissingGlobal,
+        app.createSurface(0, 40, panel.role()),
+    );
+    try std.testing.expectEqual(@as(usize, 1), panel.destroyed);
+}
+
+fn mockBareThread(server_fd: i32) void {
+    defer _ = std.os.linux.close(server_fd);
+    var mock: PointerMock = .{ .fd = server_fd };
+
+    if (!mock.waitFor(hasRegistryAndSync)) return;
+    mock.advertise(global_compositor, "wl_compositor", 6) catch return;
+    mock.advertise(global_wm_base, "xdg_wm_base", 5) catch return;
+    mock.answerSync();
+    _ = mock.waitFor(hasDestroyedSurface);
 }
