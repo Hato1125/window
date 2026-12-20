@@ -438,6 +438,7 @@ pub const PointerButtonEvent = struct {
     position: Point,
     button: PointerButton,
     state: ButtonState,
+    modifiers: Modifiers = .{},
     raw_button: u32 = 0,
 };
 
@@ -447,6 +448,7 @@ pub const PointerWheelEvent = struct {
     delta_x: f64,
     delta_y: f64,
     unit: WheelUnit,
+    modifiers: Modifiers = .{},
 };
 
 pub const Event = union(enum) {

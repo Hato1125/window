@@ -623,6 +623,7 @@ const State = struct {
                 .delta_x = delta_x,
                 .delta_y = delta_y,
                 .unit = unit,
+                .modifiers = self.modifiers,
             },
         });
     }
@@ -2631,6 +2632,7 @@ fn onPointerEvent(
                 .position = state.pointer_position,
                 .button = mapPointerButton(raw_button),
                 .state = button_state,
+                .modifiers = state.modifiers,
                 .raw_button = raw_button,
             },
         });
