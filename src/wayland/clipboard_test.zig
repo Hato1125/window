@@ -6,13 +6,13 @@ const App = root.App;
 const Event = root.Event;
 const Window = root.Window;
 
-const compositor_name = 1;
-const wm_base_name = 2;
-const seat_name = 3;
-const manager_name = 4;
+pub const compositor_name = 1;
+pub const wm_base_name = 2;
+pub const seat_name = 3;
+pub const manager_name = 4;
 const offer_id: u32 = 0xff000000;
 
-const Ids = struct {
+pub const Ids = struct {
     registry: u32 = 0,
     sync: u32 = 0,
     compositor: u32 = 0,
@@ -22,13 +22,20 @@ const Ids = struct {
     toplevel: u32 = 0,
     seat: u32 = 0,
     keyboard: u32 = 0,
+    pointer: u32 = 0,
     manager: u32 = 0,
     device: u32 = 0,
     source: u32 = 0,
     acked: bool = false,
+    maximized: bool = false,
     offered: u32 = 0,
     selected: u32 = 0,
     serial: u32 = 0,
+    dragged: u32 = 0,
+    drag_origin: u32 = 0,
+    drag_serial: u32 = 0,
+    drag_actions: u32 = 0,
+    source_destroyed: bool = false,
     // What the client wants the offer to write to.
     receiver: ?i32 = null,
     wanted: [64]u8 = undefined,
@@ -112,6 +119,10 @@ fn parse(bytes: []const u8, fd: ?i32, ids: *Ids) void {
             ids.toplevel = word(body, 0);
         } else if (sender == ids.xdg_surface and opcode == 4) {
             ids.acked = true;
+        } else if (sender == ids.toplevel and opcode == 9) {
+            ids.maximized = true;
+        } else if (sender == ids.seat and opcode == 0) {
+            ids.pointer = word(body, 0);
         } else if (sender == ids.seat and opcode == 1) {
             ids.keyboard = word(body, 0);
         } else if (sender == ids.manager and opcode == 0) {
@@ -120,6 +131,14 @@ fn parse(bytes: []const u8, fd: ?i32, ids: *Ids) void {
             ids.device = word(body, 0);
         } else if (sender == ids.source and opcode == 0) {
             ids.offered += 1;
+        } else if (sender == ids.source and opcode == 1) {
+            ids.source_destroyed = true;
+        } else if (sender == ids.source and opcode == 2) {
+            ids.drag_actions = word(body, 0);
+        } else if (sender == ids.device and opcode == 0) {
+            ids.dragged = word(body, 0);
+            ids.drag_origin = word(body, 4);
+            ids.drag_serial = word(body, 12);
         } else if (sender == ids.device and opcode == 1) {
             ids.selected = word(body, 0);
             ids.serial = word(body, 4);
@@ -135,7 +154,7 @@ fn parse(bytes: []const u8, fd: ?i32, ids: *Ids) void {
 }
 
 // Reads what the client sent, with the file it may have passed along.
-fn receive(server: i32, ids: *Ids) bool {
+pub fn receive(server: i32, ids: *Ids) bool {
     var fds: [1]linux.pollfd = .{.{
         .fd = server,
         .events = linux.POLL.IN,
@@ -174,14 +193,14 @@ fn receive(server: i32, ids: *Ids) bool {
     return true;
 }
 
-fn Message(comptime capacity: usize) type {
+pub fn Message(comptime capacity: usize) type {
     return struct {
         bytes: [capacity]u8 = undefined,
         len: usize = 8,
 
         const Self = @This();
 
-        fn of(object: u32, opcode: u16) Self {
+        pub fn of(object: u32, opcode: u16) Self {
             var message: Self = .{};
             std.mem.writeInt(u32, message.bytes[0..4], object, .little);
             std.mem.writeInt(u32, message.bytes[4..8], opcode, .little);
@@ -189,12 +208,12 @@ fn Message(comptime capacity: usize) type {
             return message;
         }
 
-        fn add(self: *Self, value: u32) void {
+        pub fn add(self: *Self, value: u32) void {
             std.mem.writeInt(u32, self.bytes[self.len..][0..4], value, .little);
             self.len += 4;
         }
 
-        fn addString(self: *Self, text: []const u8) void {
+        pub fn addString(self: *Self, text: []const u8) void {
             self.add(@intCast(text.len + 1));
             @memcpy(self.bytes[self.len..][0..text.len], text);
             const padded = std.mem.alignForward(usize, text.len + 1, 4);
@@ -202,7 +221,7 @@ fn Message(comptime capacity: usize) type {
             self.len += padded;
         }
 
-        fn finished(self: *Self) []const u8 {
+        pub fn finished(self: *Self) []const u8 {
             const header = std.mem.readInt(u32, self.bytes[4..8], .little);
             std.mem.writeInt(u32, self.bytes[4..8], header | @as(u32, @intCast(self.len)) << 16, .little);
 
@@ -211,23 +230,23 @@ fn Message(comptime capacity: usize) type {
     };
 }
 
-fn send(server: i32, bytes: []const u8) void {
+pub fn send(server: i32, bytes: []const u8) void {
     _ = linux.write(server, bytes.ptr, bytes.len);
 }
 
-fn sendWords(server: i32, object: u32, opcode: u16, words: []const u32) void {
+pub fn sendWords(server: i32, object: u32, opcode: u16, words: []const u32) void {
     var message: Message(64) = .of(object, opcode);
     for (words) |value| message.add(value);
     send(server, message.finished());
 }
 
-fn sendString(server: i32, object: u32, opcode: u16, text: []const u8) void {
+pub fn sendString(server: i32, object: u32, opcode: u16, text: []const u8) void {
     var message: Message(128) = .of(object, opcode);
     message.addString(text);
     send(server, message.finished());
 }
 
-fn sendGlobal(server: i32, ids: *const Ids, name: u32, interface: []const u8, version: u32) void {
+pub fn sendGlobal(server: i32, ids: *const Ids, name: u32, interface: []const u8, version: u32) void {
     var message: Message(128) = .of(ids.registry, 0);
     message.add(name);
     message.addString(interface);
@@ -236,7 +255,7 @@ fn sendGlobal(server: i32, ids: *const Ids, name: u32, interface: []const u8, ve
 }
 
 // Asks the source of the client for its text, through a pipe it passes along.
-fn sendWithFile(server: i32, bytes: []const u8, fd: i32) void {
+pub fn sendWithFile(server: i32, bytes: []const u8, fd: i32) void {
     var vector: [1]std.posix.iovec_const = .{.{
         .base = bytes.ptr,
         .len = bytes.len,
@@ -261,7 +280,7 @@ fn sendWithFile(server: i32, bytes: []const u8, fd: i32) void {
     _ = linux.sendmsg(server, &message, 0);
 }
 
-fn readAll(fd: i32, into: []u8) usize {
+pub fn readAll(fd: i32, into: []u8) usize {
     var filled: usize = 0;
     while (filled < into.len) {
         const count = linux.read(fd, into[filled..].ptr, into.len - filled);

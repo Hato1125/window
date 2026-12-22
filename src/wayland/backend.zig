@@ -4,6 +4,7 @@ const std = @import("std");
 const Clipboard = @import("clipboard.zig").Clipboard;
 const cursor_mod = @import("cursor.zig");
 const FallbackCursor = cursor_mod.FallbackCursor;
+const Drag = @import("drag.zig").Drag;
 const protocol = @import("protocol.zig");
 const Client = protocol.Client;
 const WlArgument = protocol.WlArgument;
@@ -14,6 +15,7 @@ const slot_map = @import("../slot_map.zig");
 const SlotMap = slot_map.SlotMap;
 const types = @import("../types.zig");
 const ButtonState = types.ButtonState;
+const DragData = types.DragData;
 const Error = types.Error;
 const Event = types.Event;
 const KeyState = types.KeyState;
@@ -456,6 +458,11 @@ const WindowEntry = struct {
     }
 };
 
+const PointerGrab = struct {
+    serial: u32,
+    button: u32,
+};
+
 const PendingWheel = struct {
     has_pixel: bool = false,
     pixel_dx: f64 = 0.0,
@@ -568,9 +575,12 @@ const State = struct {
     },
     last_input_serial: ?u32 = null,
     last_input_window: ?WindowId = null,
+    // The press that keeps the pointer on its window until it is released.
+    pointer_grab: ?PointerGrab = null,
     // Of the last key or button that was pressed, or of the keyboard focus.
     selection_serial: ?u32 = null,
     clipboard: Clipboard,
+    drag: Drag,
     pending_wheel: PendingWheel = .{},
 
     keyboard_window: ?WindowId = null,
@@ -873,6 +883,11 @@ pub const App = struct {
             .registry = registry,
             .xkb = Xkb.init() catch null,
             .clipboard = .{
+                .client = &state.client,
+                .allocator = allocator,
+                .failed = &state.allocation_failed,
+            },
+            .drag = .{
                 .client = &state.client,
                 .allocator = allocator,
                 .failed = &state.allocation_failed,
@@ -1399,6 +1414,21 @@ pub const Window = struct {
         _ = state.client.displayFlush(state.display);
     }
 
+    /// Lets the user drag `data` to another program, which copies it. Works
+    /// only while a button that was pressed in this window is held, and says
+    /// whether the drag began. The release of the button does not arrive then.
+    pub fn startDrag(self: Window, data: DragData) bool {
+        const state = self.state;
+        const grab = state.pointer_grab orelse return false;
+        if (state.pointer_window != self.id) return false;
+        if (!state.drag.start(&state.clipboard, self.lookup().surface, grab.serial, data)) return false;
+
+        state.pointer_grab = null;
+        _ = state.client.displayFlush(state.display);
+
+        return true;
+    }
+
     /// Lets the user resize the window from `edge`. Does nothing unless
     /// called while handling a press in this window.
     pub fn startResize(self: Window, edge: ResizeEdge) void {
@@ -1683,6 +1713,7 @@ fn releaseSeat(state: *State) void {
     releaseKeyboard(state);
     releaseTextInput(state);
     state.clipboard.detach();
+    state.drag.stop();
     state.last_input_serial = null;
     state.last_input_window = null;
     state.selection_serial = null;
@@ -1701,6 +1732,7 @@ fn cleanupGlobals(state: *State) void {
     const client = &state.client;
 
     releaseSeat(state);
+    state.drag.deinit();
     state.clipboard.deinit();
 
     if (state.xkb) |*xkb| {
@@ -2834,6 +2866,7 @@ fn onPointerEvent(
         }
 
         state.pointer_window = win_id;
+        state.pointer_grab = null;
         state.pointer_enter_serial = args[0].uint;
         state.pointer_position = .{
             .x = protocol.wlFixedToF64(args[2].fixed),
@@ -2890,6 +2923,14 @@ fn onPointerEvent(
             state.last_input_serial = args[0].uint;
             state.last_input_window = win_id;
             state.selection_serial = args[0].uint;
+            if (state.pointer_grab == null) {
+                state.pointer_grab = .{
+                    .serial = args[0].uint,
+                    .button = raw_button,
+                };
+            }
+        } else if (state.pointer_grab) |grab| {
+            if (grab.button == raw_button) state.pointer_grab = null;
         }
 
         state.enqueueEvent(.{

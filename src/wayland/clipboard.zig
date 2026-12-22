@@ -240,24 +240,25 @@ pub const Clipboard = struct {
             self.failed.* = true;
         };
     }
-
-    fn give(self: *Clipboard, fd: i32) void {
-        defer _ = linux.close(fd);
-
-        const flags = linux.fcntl(fd, linux.F.GETFL, 0);
-        const nonblocking: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-        _ = linux.fcntl(fd, linux.F.SETFL, flags | nonblocking);
-
-        var rest = self.copied.items;
-        while (rest.len > 0) {
-            if (!ready(fd, linux.POLL.OUT)) return;
-
-            const count = linux.write(fd, rest.ptr, rest.len);
-            if (linux.errno(count) != .SUCCESS) return;
-            rest = rest[count..];
-        }
-    }
 };
+
+// Writes `bytes` for the program that asked for them, and closes `fd`.
+pub fn give(fd: i32, bytes: []const u8) void {
+    defer _ = linux.close(fd);
+
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    const nonblocking: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+    _ = linux.fcntl(fd, linux.F.SETFL, flags | nonblocking);
+
+    var rest = bytes;
+    while (rest.len > 0) {
+        if (!ready(fd, linux.POLL.OUT)) return;
+
+        const count = linux.write(fd, rest.ptr, rest.len);
+        if (linux.errno(count) != .SUCCESS) return;
+        rest = rest[count..];
+    }
+}
 
 fn ready(fd: i32, events: i16) bool {
     var fds: [1]linux.pollfd = .{.{
@@ -332,7 +333,7 @@ fn onSourceEvent(
 
     switch (opcode) {
         protocol.data_source_event_send => {
-            if (self.source == source) self.give(args[1].fd) else _ = linux.close(args[1].fd);
+            if (self.source == source) give(args[1].fd, self.copied.items) else _ = linux.close(args[1].fd);
         },
         protocol.data_source_event_cancelled => {
             if (self.source == source) {

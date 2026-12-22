@@ -121,9 +121,14 @@ pub const data_manager_get_device: u32 = 1;
 
 pub const data_source_offer: u32 = 0;
 pub const data_source_destroy: u32 = 1;
+pub const data_source_set_actions: u32 = 2;
 pub const data_source_event_send: u32 = 1;
 pub const data_source_event_cancelled: u32 = 2;
+pub const data_source_event_dnd_finished: u32 = 4;
 
+pub const dnd_action_copy: u32 = 1;
+
+pub const data_device_start_drag: u32 = 0;
 pub const data_device_set_selection: u32 = 1;
 pub const data_device_release: u32 = 2;
 pub const data_device_event_data_offer: u32 = 0;

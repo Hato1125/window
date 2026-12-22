@@ -13,6 +13,12 @@ pub const Error = error{
     SystemResources,
 };
 
+/// What the user drags to another program.
+pub const DragData = union(enum) {
+    /// Absolute paths.
+    files: []const []const u8,
+};
+
 /// A display that windows can be shown on.
 pub const Monitor = enum(u32) { _ };
 
