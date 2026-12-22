@@ -17,6 +17,7 @@ pub const MaximizedChanged = types.MaximizedChanged;
 pub const Metrics = types.Metrics;
 pub const MetricsChanged = types.MetricsChanged;
 pub const Modifiers = types.Modifiers;
+pub const Monitor = types.Monitor;
 pub const NamedKey = types.NamedKey;
 pub const NativeHandle = types.NativeHandle;
 pub const PhysicalKey = types.PhysicalKey;

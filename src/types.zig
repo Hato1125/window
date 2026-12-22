@@ -13,6 +13,9 @@ pub const Error = error{
     SystemResources,
 };
 
+/// A display that windows can be shown on.
+pub const Monitor = enum(u32) { _ };
+
 pub const WindowId = packed struct(u64) {
     index: u32,
     generation: u32,
@@ -458,6 +461,10 @@ pub const Event = union(enum) {
     key: KeyEvent,
     maximized_changed: MaximizedChanged,
     metrics_changed: MetricsChanged,
+    /// Arrives once the compositor has told all about the monitor, also for
+    /// each monitor there is when the app starts.
+    monitor_added: Monitor,
+    monitor_removed: Monitor,
     pointer_button: PointerButtonEvent,
     pointer_entered: PointerEvent,
     pointer_left: Window,
@@ -489,7 +496,11 @@ pub const Event = union(enum) {
             .pointer_wheel => |ev| ev.window,
             .text_committed => |ev| ev.window,
             .text_preedit => |ev| ev.window,
-            .quit_requested, .wake => null,
+            .monitor_added,
+            .monitor_removed,
+            .quit_requested,
+            .wake,
+            => null,
         };
     }
 };

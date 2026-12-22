@@ -8,6 +8,7 @@ const KeyEvent = root.KeyEvent;
 const KeyState = root.KeyState;
 const LogicalKey = root.LogicalKey;
 const Metrics = root.Metrics;
+const Monitor = root.Monitor;
 const PhysicalKey = root.PhysicalKey;
 const Point = root.Point;
 const PointerButton = root.PointerButton;
@@ -159,7 +160,11 @@ const TestHandler = struct {
                     self.wheel_count += 1;
                 }
             },
-            .pointer_relative, .quit_requested => {},
+            .monitor_added,
+            .monitor_removed,
+            .pointer_relative,
+            .quit_requested,
+            => {},
             .text_committed => |ev| {
                 if (!ev.window.eql(self.window)) return;
                 self.commit_count += 1;
@@ -425,6 +430,25 @@ fn sendGlobal(
     try appendU32(&msg, allocator, name);
     try appendString(&msg, allocator, iface);
     try appendU32(&msg, allocator, version);
+    writeAll(fd, msg.items);
+}
+
+fn sendStringEvent(
+    fd: i32,
+    object_id: u32,
+    opcode: u16,
+    text: []const u8,
+) !void {
+    var page_buf: [256]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&page_buf);
+    const allocator = fba.allocator();
+
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(allocator);
+    const str_padded = std.mem.alignForward(usize, text.len + 1, 4);
+    const total_len: u16 = @intCast(8 + 4 + str_padded);
+    try appendHeader(&msg, allocator, object_id, opcode, total_len);
+    try appendString(&msg, allocator, text);
     writeAll(fd, msg.items);
 }
 
@@ -1424,6 +1448,8 @@ const MultiHandler = struct {
                 }
             },
             .maximized_changed,
+            .monitor_added,
+            .monitor_removed,
             .pointer_button,
             .pointer_moved,
             .pointer_relative,
@@ -2341,5 +2367,88 @@ fn mockBareThread(server_fd: i32) void {
     mock.advertise(global_compositor, "wl_compositor", 6) catch return;
     mock.advertise(global_wm_base, "xdg_wm_base", 5) catch return;
     mock.answerSync();
+    _ = mock.waitFor(hasDestroyedSurface);
+}
+
+test "monitors are reported as they come and go" {
+    const probe = std.c.dlopen(
+        "libwayland-client.so.0",
+        .{ .LAZY = true },
+    ) orelse return error.SkipZigTest;
+    _ = std.c.dlclose(probe);
+
+    var pair: [2]i32 = .{ -1, -1 };
+    const sock_type: u32 = std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC;
+    const rc = std.os.linux.socketpair(
+        std.os.linux.AF.UNIX,
+        sock_type,
+        0,
+        &pair,
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+
+    const server_thread = try std.Thread.spawn(.{}, mockMonitorThread, .{pair[0]});
+
+    var app = try App.initWithFd(std.testing.allocator, pair[1]);
+    defer server_thread.join();
+    defer app.deinit();
+
+    const monitor: Monitor = @fromBackingInt(global_output);
+    try std.testing.expect(app.output(monitor) != null);
+    try std.testing.expectEqualStrings("DP-1", app.monitorName(monitor).?);
+
+    _ = try app.createWindow(.{
+        .title = "kumiki-test",
+        .app_id = "dev.kumiki.test",
+        .width = 640,
+        .height = 480,
+    });
+    var handler: MonitorHandler = .{};
+    try app.run(&handler);
+
+    try std.testing.expectEqual(monitor, handler.added);
+    try std.testing.expectEqual(monitor, handler.removed);
+    try std.testing.expectEqual(null, app.output(monitor));
+    try std.testing.expectEqual(null, app.monitorName(monitor));
+}
+
+const MonitorHandler = struct {
+    added: ?Monitor = null,
+    removed: ?Monitor = null,
+
+    pub fn onEvent(self: *MonitorHandler, app: *App, event: Event) void {
+        switch (event) {
+            .monitor_added => |monitor| self.added = monitor,
+            .monitor_removed => |monitor| {
+                self.removed = monitor;
+                app.quit();
+            },
+            else => {},
+        }
+    }
+};
+
+fn hasToplevel(mock: *const PointerMock) bool {
+    return mock.toplevel_id != 0;
+}
+
+fn mockMonitorThread(server_fd: i32) void {
+    defer _ = std.os.linux.close(server_fd);
+    var mock: PointerMock = .{ .fd = server_fd };
+
+    if (!mock.waitFor(hasRegistryAndSync)) return;
+    mock.advertise(global_compositor, "wl_compositor", 6) catch return;
+    mock.advertise(global_wm_base, "xdg_wm_base", 5) catch return;
+    mock.advertise(global_output, "wl_output", 4) catch return;
+    mock.answerSync();
+
+    if (!mock.waitFor(hasSecondSync)) return;
+    sendStringEvent(server_fd, mock.output_id, 4, "DP-1") catch return;
+    sendEmptyEvent(server_fd, mock.output_id, 2);
+    mock.answerSync();
+
+    // The window shows that the app has started and holds the monitor.
+    if (!mock.waitFor(hasToplevel)) return;
+    sendSimpleU32Event(server_fd, mock.registry_id, 1, global_output);
     _ = mock.waitFor(hasDestroyedSurface);
 }

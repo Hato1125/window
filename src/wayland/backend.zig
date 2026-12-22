@@ -20,6 +20,7 @@ const KeyState = types.KeyState;
 const LogicalKey = types.LogicalKey;
 const Metrics = types.Metrics;
 const Modifiers = types.Modifiers;
+const Monitor = types.Monitor;
 const NativeHandle = types.NativeHandle;
 const PhysicalKey = types.PhysicalKey;
 const Point = types.Point;
@@ -45,6 +46,10 @@ const OutputEntry = struct {
     proxy: *WlProxy,
     scale: u32 = 1,
     refresh_mhz: u32 = 0,
+    name: [64]u8 = undefined,
+    name_len: usize = 0,
+    // Told to the app once the compositor has sent all about the output.
+    announced: bool = false,
 };
 
 // Used until the compositor reports the refresh rate of the window's output.
@@ -606,6 +611,13 @@ const State = struct {
         self.pending_events.clearRetainingCapacity();
     }
 
+    fn outputOf(self: *const State, monitor: Monitor) ?*OutputEntry {
+        for (self.outputs.items) |output|
+            if (output.global_name == @backingInt(monitor)) return output;
+
+        return null;
+    }
+
     fn enqueueEvent(self: *State, event: Event) void {
         self.pending_events.append(self.allocator, event) catch {
             self.freeEventMemory(event);
@@ -989,6 +1001,23 @@ pub const App = struct {
         }
 
         return error.MissingGlobal;
+    }
+
+    /// The wl_output of `monitor`, for the requests of a role. Null once the
+    /// monitor is removed.
+    pub fn output(self: *const App, monitor: Monitor) ?*WlProxy {
+        const found = self.state.outputOf(monitor) orelse return null;
+
+        return found.proxy;
+    }
+
+    /// The name of the connector of `monitor`, such as DP-1. Null when the
+    /// compositor has not told it or the monitor is removed.
+    pub fn monitorName(self: *const App, monitor: Monitor) ?[]const u8 {
+        const found = self.state.outputOf(monitor) orelse return null;
+        if (found.name_len == 0) return null;
+
+        return found.name[0..found.name_len];
     }
 
     fn createEntry(self: *App, width: u32, height: u32) Error!*WindowEntry {
@@ -1944,6 +1973,8 @@ fn removeGlobal(state: *State, name: u32) void {
             } else {
                 state.client.proxyDestroy(output.proxy);
             }
+            if (output.announced)
+                state.enqueueEvent(.{ .monitor_removed = @fromBackingInt(name) });
             state.allocator.destroy(output);
             return;
         }
@@ -1985,6 +2016,21 @@ fn onOutputEvent(
         const refresh_mhz = args[3].int;
         if (is_current and refresh_mhz > 0)
             output.refresh_mhz = @intCast(refresh_mhz);
+        return 0;
+    }
+    if (opcode == protocol.wl_output_event_name) {
+        const name = std.mem.span(args[0].string orelse return 0);
+        output.name_len = @min(name.len, output.name.len);
+        @memcpy(output.name[0..output.name_len], name[0..output.name_len]);
+        return 0;
+    }
+    if (opcode == protocol.wl_output_event_done) {
+        if (output.announced) return 0;
+
+        output.announced = true;
+        output.state.enqueueEvent(.{
+            .monitor_added = @fromBackingInt(output.global_name),
+        });
         return 0;
     }
     if (opcode != protocol.wl_output_event_scale) return 0;
